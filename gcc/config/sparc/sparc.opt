@@ -324,3 +324,17 @@ Enum(sparc_memory_model) String(tso) Value(SMM_TSO)
 
 EnumValue
 Enum(sparc_memory_model) String(sc) Value(SMM_SC)
+
+mstack-protector-guard=
+Target RejectNegative Joined Enum(sparc_stack_protector_guard) Var(sparc_stack_protector_guard) Init(SPARC_SSP_TLS)
+Use given stack-protector guard.
+
+Enum
+Name(sparc_stack_protector_guard) Type(enum sparc_stack_protector_guard)
+Known stack protector guard (for use with the -mstack-protector-guard= option):
+
+EnumValue
+Enum(sparc_stack_protector_guard) String(tls) Value(SPARC_SSP_TLS)
+
+EnumValue
+Enum(sparc_stack_protector_guard) String(global) Value(SPARC_SSP_GLOBAL)
