@@ -524,11 +524,20 @@ extern int dot_symbols;
 #undef DRAFT_V4_STRUCT_RET
 #define DRAFT_V4_STRUCT_RET (!TARGET_64BIT)
 
-#ifdef TARGET_LIBC_PROVIDES_SSP
-/* ppc32 glibc provides __stack_chk_guard in -0x7008(2),
+/* If glibc provides SSP, then
+   ppc32 glibc provides __stack_chk_guard in -0x7008(2),
    ppc64 glibc provides it at -0x7010(13).  */
 #define TARGET_THREAD_SSP_OFFSET	(TARGET_64BIT ? -0x7010 : -0x7008)
-#endif
+
+/* See LINUX_SSP_GUARD_SPEC.  */
+#undef SSP_GUARD_DEFAULT_SPEC
+#define SSP_GUARD_DEFAULT_SPEC						\
+  LINUX_SSP_GUARD_DEFAULT_SPEC ("-mstack-protector-guard=tls",		\
+				"-mstack-protector-guard=global")
+#undef SSP_GUARD_SPEC
+#define SSP_GUARD_SPEC							\
+  LINUX_SSP_GUARD_SPEC ("-mstack-protector-guard=tls",			\
+			"-mstack-protector-guard=global")
 
 #define POWERPC_LINUX
 

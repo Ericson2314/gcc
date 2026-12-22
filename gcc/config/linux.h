@@ -117,6 +117,34 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 #undef TARGET_HAS_BIONIC
 #define TARGET_HAS_BIONIC (OPTION_BIONIC)
 
+/* Stack protector support, by the C library in use.  glibc, musl and Bionic
+   provide it themselves, uClibc only if built with it.  configure can only
+   tell for the default C library, so what it found (link_ssp_default)
+   applies only when no other one is selected.  */
+#undef LINK_SSP_SPEC
+#define LINK_SSP_SPEC "%{fstack-protector|fstack-protector-all"		\
+  "|fstack-protector-strong|fstack-protector-explicit:"			\
+  "%{mglibc|mbionic|mmusl:;"						\
+  "muclibc:-lssp_nonshared -lssp;"					\
+  ":%(link_ssp_default)}}"
+
+/* The stack protector guard: in the thread control block where the C
+   library provides stack protector support itself (but Bionic, which uses
+   a global), else a global.  For backends taking -mstack-protector-guard=,
+   whose option strings for each are TLS and GLOBAL.  As above, what
+   configure found (ssp_guard_default) applies only when no other C library
+   is selected.  An explicit -mstack-protector-guard= wins.  */
+#if defined (TARGET_LIBC_PROVIDES_SSP) && DEFAULT_LIBC != LIBC_BIONIC
+#define LINUX_SSP_GUARD_DEFAULT_SPEC(TLS, GLOBAL) TLS
+#else
+#define LINUX_SSP_GUARD_DEFAULT_SPEC(TLS, GLOBAL) GLOBAL
+#endif
+#define LINUX_SSP_GUARD_SPEC(TLS, GLOBAL)				\
+  "%{!mstack-protector-guard=*:"					\
+  "%{mglibc|mmusl:" TLS ";"						\
+  "mbionic|muclibc:" GLOBAL ";"						\
+  ":%(ssp_guard_default)}}"
+
 /* musl avoids problematic includes by rearranging the include directories.
  * Unfortunately, this is mostly duplicated from cppdefault.cc */
 #if DEFAULT_LIBC == LIBC_MUSL

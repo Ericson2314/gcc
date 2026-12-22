@@ -96,11 +96,19 @@ along with GCC; see the file COPYING3.  If not see
 
 #define TARGET_ASM_FILE_END file_end_indicate_exec_stack
 
-#ifdef TARGET_LIBC_PROVIDES_SSP
-/* s390 glibc provides __stack_chk_guard in 0x14(tp),
-   s390x glibc provides it at 0x28(tp).  */
+/* If glibc provides SSP, then s390 glibc provides __stack_chk_guard in
+   0x14(tp), and s390x glibc provides it at 0x28(tp).  */
 #define TARGET_THREAD_SSP_OFFSET        (TARGET_64BIT ? 0x28 : 0x14)
-#endif
+
+/* See LINUX_SSP_GUARD_SPEC.  */
+#undef SSP_GUARD_DEFAULT_SPEC
+#define SSP_GUARD_DEFAULT_SPEC						\
+  LINUX_SSP_GUARD_DEFAULT_SPEC ("-mstack-protector-guard=tls",		\
+				"-mstack-protector-guard=global")
+#undef SSP_GUARD_SPEC
+#define SSP_GUARD_SPEC							\
+  LINUX_SSP_GUARD_SPEC ("-mstack-protector-guard=tls",			\
+			"-mstack-protector-guard=global")
 
 /* Define if long doubles should be mangled as 'g'.  */
 #define TARGET_ALTERNATE_LONG_DOUBLE_MANGLING
