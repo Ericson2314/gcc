@@ -6914,19 +6914,9 @@ AC_CACHE_CHECK(__stack_chk_fail in target C library,
 	 fi]
 	 ;;
        glibc)
-	 case "$target" in
-	    *-*-linux* | *-*-kfreebsd*-gnu)
-	      # glibc 2.4 and later provides __stack_chk_fail and
-	      # either __stack_chk_guard, or TLS access to stack guard canary.
-	      GCC_GLIBC_VERSION_GTE_IFELSE([2], [4], [gcc_cv_libc_provides_ssp=yes])
-	      ;;
-	    *-*-gnu*)
-	      # Avoid complicated tests (see
-	      # <http://gcc.gnu.org/ml/gcc/2008-10/msg00130.html>) and for now
-	      # simply assert that glibc does provide this, which is true for all
-	      # realistically usable GNU/Hurd configurations.
-	      gcc_cv_libc_provides_ssp=yes;;
-	 esac
+	 # glibc 2.4 and later provides __stack_chk_fail and
+	 # either __stack_chk_guard, or TLS access to stack guard canary.
+	 GCC_GLIBC_VERSION_GTE_IFELSE([2], [4], [gcc_cv_libc_provides_ssp=yes])
 	 ;;
        *)
 	 case "$target" in
