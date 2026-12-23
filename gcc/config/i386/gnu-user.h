@@ -106,10 +106,14 @@ along with GCC; see the file COPYING3.  If not see
       }									\
   } while (0)
 
-#ifdef TARGET_LIBC_PROVIDES_SSP
-/* i386 glibc provides __stack_chk_guard in %gs:0x14.  */
+/* If glibc provides SSP, then i386 glibc provides __stack_chk_guard in
+   %gs:0x14.  */
 #define TARGET_THREAD_SSP_OFFSET	0x14
-#endif
+
+/* Default to reading the guard from there, when the C library provides SSP
+   (see SSP_GUARD_SPEC).  */
+#define SSP_TLS_GUARD_SPEC \
+  "%{!mstack-protector-guard=*:-mstack-protector-guard=tls}"
 
 /* i386 glibc provides __private_ss in %gs:0x30.  */
 #define TARGET_THREAD_SPLIT_STACK_OFFSET 0x30

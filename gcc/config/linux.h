@@ -117,6 +117,31 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 #undef TARGET_HAS_BIONIC
 #define TARGET_HAS_BIONIC (OPTION_BIONIC)
 
+/* The default definition of SSP_GUARD_SPEC depends on
+   TARGET_LIBC_PROVIDES_SSP, which is only about the default libc.  We can do
+   better: glibc provides stack protector support itself since version 2.4,
+   and musl and Bionic always do.  Only for uClibc does it take configure to
+   tell, and then only when uClibc is the default libc.  */
+#if defined (TARGET_GLIBC_MAJOR) \
+    && TARGET_GLIBC_MAJOR * 1000 + TARGET_GLIBC_MINOR >= 2004
+#define LINUX_GLIBC_SSP_GUARD SSP_TLS_GUARD_SPEC
+#else
+#define LINUX_GLIBC_SSP_GUARD ""
+#endif
+
+#if DEFAULT_LIBC == LIBC_UCLIBC && defined (TARGET_LIBC_PROVIDES_SSP)
+#define LINUX_UCLIBC_SSP_GUARD SSP_TLS_GUARD_SPEC
+#else
+#define LINUX_UCLIBC_SSP_GUARD ""
+#endif
+
+#undef SSP_GUARD_SPEC
+#define SSP_GUARD_SPEC							\
+  CHOOSE_DYNAMIC_LINKER (/* glibc */ LINUX_GLIBC_SSP_GUARD,		\
+			 /* uClibc */ LINUX_UCLIBC_SSP_GUARD,		\
+			 /* Bionic */ SSP_TLS_GUARD_SPEC,		\
+			 /* musl */ SSP_TLS_GUARD_SPEC)
+
 /* musl avoids problematic includes by rearranging the include directories.
  * Unfortunately, this is mostly duplicated from cppdefault.cc */
 #if DEFAULT_LIBC == LIBC_MUSL

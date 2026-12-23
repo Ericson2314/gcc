@@ -3102,13 +3102,7 @@ ix86_option_override_internal (bool main_args_p,
 
   /* Handle stack protector */
   if (!opts_set->x_ix86_stack_protector_guard)
-    {
-#ifdef TARGET_THREAD_SSP_OFFSET
-      opts->x_ix86_stack_protector_guard = SSP_TLS;
-#else
-      opts->x_ix86_stack_protector_guard = SSP_GLOBAL;
-#endif
-    }
+    opts->x_ix86_stack_protector_guard = SSP_GLOBAL;
 
   if (opts_set->x_ix86_stack_protector_guard_offset_str)
     {

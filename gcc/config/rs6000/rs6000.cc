@@ -4852,11 +4852,7 @@ rs6000_option_override_internal (bool global_init_p)
 
   /* Handle stack protector */
   if (!OPTION_SET_P (rs6000_stack_protector_guard))
-#ifdef TARGET_THREAD_SSP_OFFSET
-    rs6000_stack_protector_guard = SSP_TLS;
-#else
     rs6000_stack_protector_guard = SSP_GLOBAL;
-#endif
 
 #ifdef TARGET_THREAD_SSP_OFFSET
   rs6000_stack_protector_guard_offset = TARGET_THREAD_SSP_OFFSET;
