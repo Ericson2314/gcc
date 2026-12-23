@@ -1035,11 +1035,9 @@ proper position among the other output files.  */
 
 /* Rest of the link flags for stack protector support.  Uses
    LINK_SSP_LIBS_SPEC defined above.  */
-#ifndef LINK_SSP_SPEC
 #define LINK_SSP_SPEC "%{fstack-protector|fstack-protector-all" \
 		       "|fstack-protector-strong|fstack-protector-explicit" \
 		       ":" LINK_SSP_LIBS_SPEC "}"
-#endif
 
 /* With --enable-default-ssp, protect the stack unless the command line
    says otherwise.  Doing this in the driver means the link spec above sees
