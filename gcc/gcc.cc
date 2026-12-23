@@ -1023,15 +1023,22 @@ proper position among the other output files.  */
 #define LINK_GCC_C_SEQUENCE_SPEC "%G %{!nolibc:%L %G}"
 #endif
 
-#ifndef LINK_SSP_SPEC
+/* Libraries for stack protector support, when the C library does not
+   provide it.  This is the only part that is configure-dependent.  */
+#ifndef LINK_SSP_LIBS_SPEC
 #ifdef TARGET_LIBC_PROVIDES_SSP
-#define LINK_SSP_SPEC "%{fstack-protector|fstack-protector-all" \
-		       "|fstack-protector-strong|fstack-protector-explicit:}"
+#define LINK_SSP_LIBS_SPEC ""
 #else
+#define LINK_SSP_LIBS_SPEC "-lssp_nonshared -lssp"
+#endif
+#endif
+
+/* Rest of the link flags for stack protector support.  Uses
+   LINK_SSP_LIBS_SPEC defined above.  */
+#ifndef LINK_SSP_SPEC
 #define LINK_SSP_SPEC "%{fstack-protector|fstack-protector-all" \
 		       "|fstack-protector-strong|fstack-protector-explicit" \
-		       ":-lssp_nonshared -lssp}"
-#endif
+		       ":" LINK_SSP_LIBS_SPEC "}"
 #endif
 
 #ifdef ENABLE_DEFAULT_PIE
