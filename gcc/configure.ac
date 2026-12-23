@@ -6901,43 +6901,41 @@ AC_CACHE_CHECK(__stack_chk_fail in target C library,
   elif test "x$enable_libssp" = "xyes"; then
     gcc_cv_libc_provides_ssp=no
   else
-    case "$target" in
-       *-*-musl*)
-	 # All versions of musl provide stack protector
+    case "$default_libc" in
+       musl | bionic)
+	 # All versions of musl and Bionic provide stack protector support.
 	 gcc_cv_libc_provides_ssp=yes;;
-       *-*-linux* | *-*-kfreebsd*-gnu)
-      # glibc 2.4 and later provides __stack_chk_fail and
-      # either __stack_chk_guard, or TLS access to stack guard canary.
-      GCC_GLIBC_VERSION_GTE_IFELSE([2], [4], [gcc_cv_libc_provides_ssp=yes], [
-      [if test -f $target_header_dir/features.h \
-	 && $EGREP '^[ 	]*#[ 	]*define[ 	]+__GNU_LIBRARY__[ 	]+([1-9][0-9]|[6-9])' \
-	    $target_header_dir/features.h > /dev/null; then
-	if $EGREP '^[ 	]*#[ 	]*define[ 	]+__UCLIBC__[ 	]+1' \
-	     $target_header_dir/features.h > /dev/null && \
-	     test -f $target_header_dir/bits/uClibc_config.h && \
-	     $EGREP '^[ 	]*#[ 	]*define[ 	]+__UCLIBC_HAS_SSP__[ 	]+1' \
-	     $target_header_dir/bits/uClibc_config.h > /dev/null; then
-	  gcc_cv_libc_provides_ssp=yes
-	fi
-      # all versions of Bionic support stack protector
-      elif test -f $target_header_dir/sys/cdefs.h \
-        && $EGREP '^[  ]*#[    ]*define[       ]+__BIONIC__[   ]+1' \
-           $target_header_dir/sys/cdefs.h > /dev/null; then
-         gcc_cv_libc_provides_ssp=yes
-      fi]])
-	;;
-       *-*-gnu*)
-	 # Avoid complicated tests (see
-	 # <http://gcc.gnu.org/ml/gcc/2008-10/msg00130.html>) and for now
-	 # simply assert that glibc does provide this, which is true for all
-	 # realistically usable GNU/Hurd configurations.
-	 # All supported versions of musl provide it as well
-	 gcc_cv_libc_provides_ssp=yes;;
-       *-*-darwin* | *-*-freebsd* | *-*-netbsd*)
-	 AC_CHECK_FUNC(__stack_chk_fail,[gcc_cv_libc_provides_ssp=yes],
-           [echo "no __stack_chk_fail on this target"])
-        ;;
-       *) gcc_cv_libc_provides_ssp=no ;;
+       uclibc)
+	 # uClibc does if it was built with it.
+	 [if test -f $target_header_dir/bits/uClibc_config.h \
+	    && $EGREP '^[ 	]*#[ 	]*define[ 	]+__UCLIBC_HAS_SSP__[ 	]+1' \
+	       $target_header_dir/bits/uClibc_config.h > /dev/null; then
+	   gcc_cv_libc_provides_ssp=yes
+	 fi]
+	 ;;
+       glibc)
+	 case "$target" in
+	    *-*-linux* | *-*-kfreebsd*-gnu)
+	      # glibc 2.4 and later provides __stack_chk_fail and
+	      # either __stack_chk_guard, or TLS access to stack guard canary.
+	      GCC_GLIBC_VERSION_GTE_IFELSE([2], [4], [gcc_cv_libc_provides_ssp=yes])
+	      ;;
+	    *-*-gnu*)
+	      # Avoid complicated tests (see
+	      # <http://gcc.gnu.org/ml/gcc/2008-10/msg00130.html>) and for now
+	      # simply assert that glibc does provide this, which is true for all
+	      # realistically usable GNU/Hurd configurations.
+	      gcc_cv_libc_provides_ssp=yes;;
+	 esac
+	 ;;
+       *)
+	 case "$target" in
+	    *-*-darwin* | *-*-freebsd* | *-*-netbsd*)
+	      AC_CHECK_FUNC(__stack_chk_fail,[gcc_cv_libc_provides_ssp=yes],
+		[echo "no __stack_chk_fail on this target"])
+	      ;;
+	 esac
+	 ;;
     esac
   fi])
 
