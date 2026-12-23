@@ -873,8 +873,9 @@ char sparc_hard_reg_printed[8];
 #define TARGET_OPTION_OVERRIDE sparc_option_override
 
 #ifdef TARGET_THREAD_SSP_OFFSET
+static tree sparc_stack_protect_guard (void);
 #undef TARGET_STACK_PROTECT_GUARD
-#define TARGET_STACK_PROTECT_GUARD hook_tree_void_null
+#define TARGET_STACK_PROTECT_GUARD sparc_stack_protect_guard
 #endif
 
 #if !HAVE_SOLARIS_AS
@@ -13948,5 +13949,18 @@ sparc_c_mode_for_floating_type (enum tree_index ti)
     return SPARC_LONG_DOUBLE_TYPE_SIZE == 128 ? TFmode : DFmode;
   return default_mode_for_floating_type (ti);
 }
+
+#ifdef TARGET_THREAD_SSP_OFFSET
+/* Implement TARGET_STACK_PROTECT_GUARD: none for a guard in the thread
+   control block, else the usual global.  */
+
+static tree
+sparc_stack_protect_guard (void)
+{
+  if (sparc_stack_protector_guard == SPARC_SSP_TLS)
+    return NULL_TREE;
+  return default_stack_protect_guard ();
+}
+#endif
 
 #include "gt-sparc.h"

@@ -70,4 +70,12 @@ enum sparc_memory_model_type {
   SMM_SC	/* Sequential Consistency.  */
 };
 
+
+/* Where to get the canary for the stack protector.  */
+enum sparc_stack_protector_guard
+{
+  SPARC_SSP_TLS,	/* per-thread canary in the thread control block */
+  SPARC_SSP_GLOBAL	/* global canary */
+};
+
 #endif
