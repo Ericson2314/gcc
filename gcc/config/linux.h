@@ -117,6 +117,16 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 #undef TARGET_HAS_BIONIC
 #define TARGET_HAS_BIONIC (OPTION_BIONIC)
 
+/* Libraries for stack protector support, by the C library in use.  glibc,
+   musl and Bionic provide it themselves, uClibc only if built with it.
+   configure can only tell for the default C library, so what it found
+   (link_ssp_libs_default) applies only when no other one is selected.  */
+#undef LINK_SSP_LIBS_SPEC
+#define LINK_SSP_LIBS_SPEC						\
+  "%{mglibc|mbionic|mmusl:;"						\
+  "muclibc:-lssp_nonshared -lssp;"					\
+  ":%(link_ssp_libs_default)}"
+
 /* The stack protector guard: in the thread control block where the C
    library provides stack protector support itself (but Bionic, which uses
    a global), else a global.  For backends taking -mstack-protector-guard=,

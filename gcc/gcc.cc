@@ -1035,20 +1035,24 @@ proper position among the other output files.  */
 #endif
 
 /* Libraries for stack protector support, when the C library does not
-   provide it.  This is the only part that is configure-dependent.  */
-#ifndef LINK_SSP_LIBS_SPEC
+   provide it.  What configure found goes in LINK_SSP_LIBS_DEFAULT_SPEC, so
+   a specs file can override just that.  */
+#ifndef LINK_SSP_LIBS_DEFAULT_SPEC
 #ifdef TARGET_LIBC_PROVIDES_SSP
-#define LINK_SSP_LIBS_SPEC ""
+#define LINK_SSP_LIBS_DEFAULT_SPEC ""
 #else
-#define LINK_SSP_LIBS_SPEC "-lssp_nonshared -lssp"
+#define LINK_SSP_LIBS_DEFAULT_SPEC "-lssp_nonshared -lssp"
 #endif
+#endif
+#ifndef LINK_SSP_LIBS_SPEC
+#define LINK_SSP_LIBS_SPEC "%(link_ssp_libs_default)"
 #endif
 
-/* Rest of the link flags for stack protector support.  Uses
-   LINK_SSP_LIBS_SPEC defined above.  */
+/* Rest of the link flags for stack protector support.  Uses link_ssp_libs
+   defined above.  */
 #define LINK_SSP_SPEC "%{fstack-protector|fstack-protector-all" \
 		       "|fstack-protector-strong|fstack-protector-explicit" \
-		       ":" LINK_SSP_LIBS_SPEC "}"
+		       ":%(link_ssp_libs)}"
 
 #ifdef ENABLE_DEFAULT_PIE
 #define PIE_SPEC		"!no-pie"
@@ -1257,6 +1261,8 @@ static const char *cc1_spec = CC1_SPEC OS_CC1_SPEC;
 static const char *cc1plus_spec = CC1PLUS_SPEC;
 static const char *link_gcc_c_sequence_spec = LINK_GCC_C_SEQUENCE_SPEC;
 static const char *link_ssp_spec = LINK_SSP_SPEC;
+static const char *link_ssp_libs_spec = LINK_SSP_LIBS_SPEC;
+static const char *link_ssp_libs_default_spec = LINK_SSP_LIBS_DEFAULT_SPEC;
 static const char *ssp_guard_spec = SSP_GUARD_SPEC;
 static const char *ssp_guard_default_spec = SSP_GUARD_DEFAULT_SPEC;
 static const char *asm_spec = ASM_SPEC;
@@ -1779,6 +1785,8 @@ static struct spec_list static_specs[] =
   INIT_STATIC_SPEC ("cc1plus",			&cc1plus_spec),
   INIT_STATIC_SPEC ("link_gcc_c_sequence",	&link_gcc_c_sequence_spec),
   INIT_STATIC_SPEC ("link_ssp",			&link_ssp_spec),
+  INIT_STATIC_SPEC ("link_ssp_libs",		&link_ssp_libs_spec),
+  INIT_STATIC_SPEC ("link_ssp_libs_default",	&link_ssp_libs_default_spec),
   INIT_STATIC_SPEC ("ssp_guard",			&ssp_guard_spec),
   INIT_STATIC_SPEC ("ssp_guard_default",	&ssp_guard_default_spec),
   INIT_STATIC_SPEC ("endfile",			&endfile_spec),
