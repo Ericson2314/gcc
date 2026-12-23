@@ -1023,10 +1023,31 @@ proper position among the other output files.  */
 #define LINK_GCC_C_SEQUENCE_SPEC "%G %{!nolibc:%L %G}"
 #endif
 
+/* Whether the default C library provides stack protector support.  For
+   glibc, musl and Bionic we know without configure: glibc does since
+   version 2.4, and musl and Bionic always do.  For any other C library,
+   configure tells.  */
+#ifndef DEFAULT_LIBC_PROVIDES_SSP
+#if DEFAULT_LIBC == LIBC_GLIBC
+#if defined (TARGET_GLIBC_MAJOR) \
+    && TARGET_GLIBC_MAJOR * 1000 + TARGET_GLIBC_MINOR >= 2004
+#define DEFAULT_LIBC_PROVIDES_SSP 1
+#else
+#define DEFAULT_LIBC_PROVIDES_SSP 0
+#endif
+#elif DEFAULT_LIBC == LIBC_MUSL || DEFAULT_LIBC == LIBC_BIONIC
+#define DEFAULT_LIBC_PROVIDES_SSP 1
+#elif defined (TARGET_LIBC_PROVIDES_SSP)
+#define DEFAULT_LIBC_PROVIDES_SSP 1
+#else
+#define DEFAULT_LIBC_PROVIDES_SSP 0
+#endif
+#endif
+
 /* Libraries for stack protector support, when the C library does not
-   provide it.  This is the only part that is configure-dependent.  */
+   provide it.  This is the only part that depends on the C library.  */
 #ifndef LINK_SSP_LIBS_SPEC
-#ifdef TARGET_LIBC_PROVIDES_SSP
+#if DEFAULT_LIBC_PROVIDES_SSP
 #define LINK_SSP_LIBS_SPEC ""
 #else
 #define LINK_SSP_LIBS_SPEC "-lssp_nonshared -lssp"
@@ -1042,12 +1063,12 @@ proper position among the other output files.  */
 /* Targets that can keep the stack protector guard in the thread control
    block define SSP_TLS_GUARD_SPEC to select it.  SSP_GUARD_SPEC is the
    driver self spec that does so when the C library provides SSP; this
-   default goes by TARGET_LIBC_PROVIDES_SSP.  */
+   default goes by DEFAULT_LIBC_PROVIDES_SSP.  */
 #ifndef SSP_TLS_GUARD_SPEC
 #define SSP_TLS_GUARD_SPEC ""
 #endif
 #ifndef SSP_GUARD_SPEC
-#ifdef TARGET_LIBC_PROVIDES_SSP
+#if DEFAULT_LIBC_PROVIDES_SSP
 #define SSP_GUARD_SPEC SSP_TLS_GUARD_SPEC
 #else
 #define SSP_GUARD_SPEC ""

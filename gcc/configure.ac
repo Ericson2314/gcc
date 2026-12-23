@@ -6892,53 +6892,63 @@ AC_ARG_ENABLE(libssp,
     ;;
 esac], [])
 
-# Test for stack protector support in target C library.
-AC_CACHE_CHECK(__stack_chk_fail in target C library,
-  gcc_cv_libc_provides_ssp,
-  [gcc_cv_libc_provides_ssp=no
-  if test "x$enable_libssp" = "xno"; then
-    gcc_cv_libc_provides_ssp=yes
-  elif test "x$enable_libssp" = "xyes"; then
-    gcc_cv_libc_provides_ssp=no
-  else
-    case "$default_libc" in
-       musl | bionic)
-	 # All versions of musl and Bionic provide stack protector support.
-	 gcc_cv_libc_provides_ssp=yes;;
-       uclibc)
-	 # uClibc does if it was built with it.
-	 [if test -f $target_header_dir/bits/uClibc_config.h \
-	    && $EGREP '^[ 	]*#[ 	]*define[ 	]+__UCLIBC_HAS_SSP__[ 	]+1' \
-	       $target_header_dir/bits/uClibc_config.h > /dev/null; then
-	   gcc_cv_libc_provides_ssp=yes
-	 fi]
-	 ;;
-       glibc)
-	 # glibc 2.4 and later provides __stack_chk_fail and
-	 # either __stack_chk_guard, or TLS access to stack guard canary.
-	 GCC_GLIBC_VERSION_GTE_IFELSE([2], [4], [gcc_cv_libc_provides_ssp=yes])
-	 ;;
-       *)
-	 case "$target" in
-	    *-*-darwin* | *-*-freebsd* | *-*-netbsd*)
-	      AC_CHECK_FUNC(__stack_chk_fail,[gcc_cv_libc_provides_ssp=yes],
-		[echo "no __stack_chk_fail on this target"])
-	      ;;
-	 esac
-	 ;;
-    esac
-  fi])
-
-if test x$gcc_cv_libc_provides_ssp = xyes; then
-  AC_DEFINE(TARGET_LIBC_PROVIDES_SSP, 1,
-	    [Define if your target C library provides stack protector support])
-fi
+# Test for stack protector support in the default C library, which
+# --enable-default-ssp needs.  For glibc, musl and Bionic the compiler
+# decides by itself (see DEFAULT_LIBC_PROVIDES_SSP in gcc.cc and
+# config/linux.h), so there is no check, and TARGET_LIBC_PROVIDES_SSP is
+# only defined for the other C libraries.
+case "$default_libc" in
+  glibc)
+    # glibc 2.4 and later provides __stack_chk_fail and
+    # either __stack_chk_guard, or TLS access to stack guard canary.
+    default_libc_provides_ssp=no
+    GCC_GLIBC_VERSION_GTE_IFELSE([2], [4], [default_libc_provides_ssp=yes])
+    ;;
+  musl | bionic)
+    # All versions of musl and Bionic provide stack protector support.
+    default_libc_provides_ssp=yes
+    ;;
+  *)
+    AC_CACHE_CHECK(__stack_chk_fail in target C library,
+      gcc_cv_libc_provides_ssp,
+      [gcc_cv_libc_provides_ssp=no
+      if test "x$enable_libssp" = "xno"; then
+	gcc_cv_libc_provides_ssp=yes
+      elif test "x$enable_libssp" = "xyes"; then
+	gcc_cv_libc_provides_ssp=no
+      else
+	case "$default_libc" in
+	  uclibc)
+	    # uClibc does if it was built with it.
+	    [if test -f $target_header_dir/bits/uClibc_config.h \
+	       && $EGREP '^[ 	]*#[ 	]*define[ 	]+__UCLIBC_HAS_SSP__[ 	]+1' \
+		  $target_header_dir/bits/uClibc_config.h > /dev/null; then
+	      gcc_cv_libc_provides_ssp=yes
+	    fi]
+	    ;;
+	  *)
+	    case "$target" in
+	      *-*-darwin* | *-*-freebsd* | *-*-netbsd*)
+		AC_CHECK_FUNC(__stack_chk_fail,[gcc_cv_libc_provides_ssp=yes],
+		  [echo "no __stack_chk_fail on this target"])
+		;;
+	    esac
+	    ;;
+	esac
+      fi])
+    if test x$gcc_cv_libc_provides_ssp = xyes; then
+      AC_DEFINE(TARGET_LIBC_PROVIDES_SSP, 1,
+		[Define if your target C library provides stack protector support])
+    fi
+    default_libc_provides_ssp=$gcc_cv_libc_provides_ssp
+    ;;
+esac
 
 # Check whether --enable-default-ssp was given.
 AC_ARG_ENABLE(default-ssp,
 [AS_HELP_STRING([--enable-default-ssp],
   [enable Stack Smashing Protection as default])],[
-if test x$gcc_cv_libc_provides_ssp = xyes; then
+if test x$default_libc_provides_ssp = xyes; then
   case "$target" in
     ia64*-*-*) enable_default_ssp=no ;;
     *) enable_default_ssp=$enableval ;;

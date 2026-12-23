@@ -33831,69 +33831,79 @@ esac
 fi
 
 
-# Test for stack protector support in target C library.
-{ $as_echo "$as_me:${as_lineno-$LINENO}: checking __stack_chk_fail in target C library" >&5
+# Test for stack protector support in the default C library, which
+# --enable-default-ssp needs.  For glibc, musl and Bionic the compiler
+# decides by itself (see DEFAULT_LIBC_PROVIDES_SSP in gcc.cc and
+# config/linux.h), so there is no check, and TARGET_LIBC_PROVIDES_SSP is
+# only defined for the other C libraries.
+case "$default_libc" in
+  glibc)
+    # glibc 2.4 and later provides __stack_chk_fail and
+    # either __stack_chk_guard, or TLS access to stack guard canary.
+    default_libc_provides_ssp=no
+
+if test $glibc_version_major -gt 2 \
+  || ( test $glibc_version_major -eq 2 && test $glibc_version_minor -ge 4 ); then :
+  default_libc_provides_ssp=yes
+fi
+    ;;
+  musl | bionic)
+    # All versions of musl and Bionic provide stack protector support.
+    default_libc_provides_ssp=yes
+    ;;
+  *)
+    { $as_echo "$as_me:${as_lineno-$LINENO}: checking __stack_chk_fail in target C library" >&5
 $as_echo_n "checking __stack_chk_fail in target C library... " >&6; }
 if ${gcc_cv_libc_provides_ssp+:} false; then :
   $as_echo_n "(cached) " >&6
 else
   gcc_cv_libc_provides_ssp=no
-  if test "x$enable_libssp" = "xno"; then
-    gcc_cv_libc_provides_ssp=yes
-  elif test "x$enable_libssp" = "xyes"; then
-    gcc_cv_libc_provides_ssp=no
-  else
-    case "$default_libc" in
-       musl | bionic)
-	 # All versions of musl and Bionic provide stack protector support.
-	 gcc_cv_libc_provides_ssp=yes;;
-       uclibc)
-	 # uClibc does if it was built with it.
-	 if test -f $target_header_dir/bits/uClibc_config.h \
-	    && $EGREP '^[ 	]*#[ 	]*define[ 	]+__UCLIBC_HAS_SSP__[ 	]+1' \
-	       $target_header_dir/bits/uClibc_config.h > /dev/null; then
-	   gcc_cv_libc_provides_ssp=yes
-	 fi
-	 ;;
-       glibc)
-	 # glibc 2.4 and later provides __stack_chk_fail and
-	 # either __stack_chk_guard, or TLS access to stack guard canary.
-
-if test $glibc_version_major -gt 2 \
-  || ( test $glibc_version_major -eq 2 && test $glibc_version_minor -ge 4 ); then :
-  gcc_cv_libc_provides_ssp=yes
-fi
-	 ;;
-       *)
-	 case "$target" in
-	    *-*-darwin* | *-*-freebsd* | *-*-netbsd*)
-	      ac_fn_cxx_check_func "$LINENO" "__stack_chk_fail" "ac_cv_func___stack_chk_fail"
+      if test "x$enable_libssp" = "xno"; then
+	gcc_cv_libc_provides_ssp=yes
+      elif test "x$enable_libssp" = "xyes"; then
+	gcc_cv_libc_provides_ssp=no
+      else
+	case "$default_libc" in
+	  uclibc)
+	    # uClibc does if it was built with it.
+	    if test -f $target_header_dir/bits/uClibc_config.h \
+	       && $EGREP '^[ 	]*#[ 	]*define[ 	]+__UCLIBC_HAS_SSP__[ 	]+1' \
+		  $target_header_dir/bits/uClibc_config.h > /dev/null; then
+	      gcc_cv_libc_provides_ssp=yes
+	    fi
+	    ;;
+	  *)
+	    case "$target" in
+	      *-*-darwin* | *-*-freebsd* | *-*-netbsd*)
+		ac_fn_cxx_check_func "$LINENO" "__stack_chk_fail" "ac_cv_func___stack_chk_fail"
 if test "x$ac_cv_func___stack_chk_fail" = xyes; then :
   gcc_cv_libc_provides_ssp=yes
 else
   echo "no __stack_chk_fail on this target"
 fi
 
-	      ;;
-	 esac
-	 ;;
-    esac
-  fi
+		;;
+	    esac
+	    ;;
+	esac
+      fi
 fi
 { $as_echo "$as_me:${as_lineno-$LINENO}: result: $gcc_cv_libc_provides_ssp" >&5
 $as_echo "$gcc_cv_libc_provides_ssp" >&6; }
-
-if test x$gcc_cv_libc_provides_ssp = xyes; then
+    if test x$gcc_cv_libc_provides_ssp = xyes; then
 
 $as_echo "#define TARGET_LIBC_PROVIDES_SSP 1" >>confdefs.h
 
-fi
+    fi
+    default_libc_provides_ssp=$gcc_cv_libc_provides_ssp
+    ;;
+esac
 
 # Check whether --enable-default-ssp was given.
 # Check whether --enable-default-ssp was given.
 if test "${enable_default_ssp+set}" = set; then :
   enableval=$enable_default_ssp;
-if test x$gcc_cv_libc_provides_ssp = xyes; then
+if test x$default_libc_provides_ssp = xyes; then
   case "$target" in
     ia64*-*-*) enable_default_ssp=no ;;
     *) enable_default_ssp=$enableval ;;
