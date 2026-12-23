@@ -1023,6 +1023,17 @@ proper position among the other output files.  */
 #define LINK_GCC_C_SEQUENCE_SPEC "%G %{!nolibc:%L %G}"
 #endif
 
+/* Options for where the stack protector guard lives, added to the command
+   line before anything else sees it, so a target can default them.  What
+   configure found goes in SSP_GUARD_DEFAULT_SPEC, so a specs file can
+   override just that.  */
+#ifndef SSP_GUARD_DEFAULT_SPEC
+#define SSP_GUARD_DEFAULT_SPEC ""
+#endif
+#ifndef SSP_GUARD_SPEC
+#define SSP_GUARD_SPEC "%(ssp_guard_default)"
+#endif
+
 /* Libraries for stack protector support, when the C library does not
    provide it.  This is the only part that is configure-dependent.  */
 #ifndef LINK_SSP_LIBS_SPEC
@@ -1246,6 +1257,8 @@ static const char *cc1_spec = CC1_SPEC OS_CC1_SPEC;
 static const char *cc1plus_spec = CC1PLUS_SPEC;
 static const char *link_gcc_c_sequence_spec = LINK_GCC_C_SEQUENCE_SPEC;
 static const char *link_ssp_spec = LINK_SSP_SPEC;
+static const char *ssp_guard_spec = SSP_GUARD_SPEC;
+static const char *ssp_guard_default_spec = SSP_GUARD_DEFAULT_SPEC;
 static const char *asm_spec = ASM_SPEC;
 static const char *asm_final_spec = ASM_FINAL_SPEC;
 static const char *link_spec = LINK_SPEC LIBC_LINK_SPEC;
@@ -1393,6 +1406,7 @@ static const char *const multilib_defaults_raw[] = MULTILIB_DEFAULTS;
 
 static const char *const driver_self_specs[] = {
   "%{fdump-final-insns:-fdump-final-insns=.} %<fdump-final-insns",
+  "%(ssp_guard)",
   DRIVER_SELF_SPECS, CONFIGURE_SPECS, GOMP_SELF_SPECS, GTM_SELF_SPECS,
   /* This discards -fmultiflags at the end of self specs processing in the
      driver, so that it is effectively Ignored, without actually marking it as
@@ -1765,6 +1779,8 @@ static struct spec_list static_specs[] =
   INIT_STATIC_SPEC ("cc1plus",			&cc1plus_spec),
   INIT_STATIC_SPEC ("link_gcc_c_sequence",	&link_gcc_c_sequence_spec),
   INIT_STATIC_SPEC ("link_ssp",			&link_ssp_spec),
+  INIT_STATIC_SPEC ("ssp_guard",			&ssp_guard_spec),
+  INIT_STATIC_SPEC ("ssp_guard_default",	&ssp_guard_default_spec),
   INIT_STATIC_SPEC ("endfile",			&endfile_spec),
   INIT_STATIC_SPEC ("link",			&link_spec),
   INIT_STATIC_SPEC ("lib",			&lib_spec),
