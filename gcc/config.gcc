@@ -69,6 +69,11 @@
 #
 #  tm_defines		List of target macros to define for all compilations.
 #
+#  default_libc		The C library the target uses by default: glibc,
+#			uclibc, bionic or musl.  Set for GNU, Linux and
+#			uClinux targets, and a few others that share their
+#			headers; passed on as DEFAULT_LIBC in tm_defines.
+#
 #  tm_file		A list of target macro files, if different from
 #			"$cpu_type/$cpu_type.h". Usually it's constructed
 #			per target in a way like this:
@@ -235,6 +240,7 @@ target_has_targetdm=no
 target_has_targetrustm=no
 target_has_targetjitm=no
 tm_defines=
+default_libc=
 xm_defines=
 # Set this to force installation and use of collect2.
 use_collect2=
@@ -990,16 +996,16 @@ case ${target} in
   esac
   case $target in
     *-*-*android*)
-      tm_defines="$tm_defines DEFAULT_LIBC=LIBC_BIONIC"
+      default_libc=bionic
       ;;
     *-*-*uclibc* | *-*-uclinuxfdpiceabi)
-      tm_defines="$tm_defines DEFAULT_LIBC=LIBC_UCLIBC"
+      default_libc=uclibc
       ;;
     *-*-*musl*)
-      tm_defines="$tm_defines DEFAULT_LIBC=LIBC_MUSL"
+      default_libc=musl
       ;;
     *)
-      tm_defines="$tm_defines DEFAULT_LIBC=LIBC_GLIBC"
+      default_libc=glibc
       ;;
   esac
   # Assume that glibc or uClibc or Bionic are being used and so __cxa_atexit
@@ -1110,7 +1116,8 @@ case ${target} in
   case ${enable_threads} in
     "" | yes | posix) thread_file='posix' ;;
   esac
-  tm_defines="$tm_defines DEFAULT_LIBC=LIBC_UCLIBC SINGLE_LIBC"
+  default_libc=uclibc
+  tm_defines="$tm_defines SINGLE_LIBC"
   ;;
 *-*-rdos*)
   use_gcc_stdint=wrap
@@ -1821,13 +1828,13 @@ csky-*-*)
 
 		case ${target} in
 		    csky-*-linux-gnu*)
-			tm_defines="$tm_defines DEFAULT_LIBC=LIBC_GLIBC"
+			default_libc=glibc
 			# Force .init_array support.  The configure script cannot always
 			# automatically detect that GAS supports it, yet we require it.
 			gcc_cv_initfini_array=yes
 			;;
 		    csky-*-linux-uclibc*)
-			tm_defines="$tm_defines DEFAULT_LIBC=LIBC_UCLIBC"
+			default_libc=uclibc
 			default_use_cxa_atexit=no
 			;;
 		    *)
@@ -3185,7 +3192,7 @@ powerpc*-wrs-vxworks7r*)
 	tmake_file="${tmake_file} t-linux rs6000/t-linux64 rs6000/t-fprules rs6000/t-ppccomm"
 	tmake_file="${tmake_file} rs6000/t-vxworks"
 
-	tm_defines="$tm_defines DEFAULT_LIBC=LIBC_GLIBC"
+	default_libc=glibc
 	extra_objs="$extra_objs linux.o rs6000-linux.o"
 	;;
 powerpc-wrs-vxworks*)
@@ -3666,6 +3673,10 @@ am33_2.0-*-linux*)
 	exit 1
 	;;
 esac
+
+if test -n "$default_libc"; then
+  tm_defines="$tm_defines DEFAULT_LIBC=LIBC_`echo $default_libc | tr a-z A-Z`"
+fi
 
 case ${target} in
 i[34567]86-*-linux* | x86_64-*-linux*)
