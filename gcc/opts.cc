@@ -1218,7 +1218,7 @@ finish_options (struct gcc_options *opts, struct gcc_options *opts_set,
 	  flag_stack_protector_set_by_fhardened_p = true;
 	}
       else
-	opts->x_flag_stack_protect = DEFAULT_FLAG_SSP;
+	opts->x_flag_stack_protect = 0;
     }
   else if (opts->x_flag_hardened
 	   && opts->x_flag_stack_protect != SPCT_FLAG_STRONG)

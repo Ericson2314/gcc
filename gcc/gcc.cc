@@ -1034,6 +1034,18 @@ proper position among the other output files.  */
 #endif
 #endif
 
+/* With --enable-default-ssp, protect the stack unless the command line
+   says otherwise.  Doing this in the driver means the link spec above sees
+   the option and links libssp when the C library does not provide stack
+   protector support.  -fhardened chooses for itself, in the compiler.  */
+#ifdef ENABLE_DEFAULT_SSP
+#define SSP_DEFAULT_SPEC \
+  "%{!fstack-protector*:%{!fno-stack-protector:%{!fhardened:" \
+  "-fstack-protector-strong}}}"
+#else
+#define SSP_DEFAULT_SPEC ""
+#endif
+
 #ifdef ENABLE_DEFAULT_PIE
 #define PIE_SPEC		"!no-pie"
 #define NO_FPIE1_SPEC		"fno-pie"
@@ -1388,6 +1400,7 @@ static const char *const multilib_defaults_raw[] = MULTILIB_DEFAULTS;
 
 static const char *const driver_self_specs[] = {
   "%{fdump-final-insns:-fdump-final-insns=.} %<fdump-final-insns",
+  SSP_DEFAULT_SPEC,
   DRIVER_SELF_SPECS, CONFIGURE_SPECS, GOMP_SELF_SPECS, GTM_SELF_SPECS,
   /* This discards -fmultiflags at the end of self specs processing in the
      driver, so that it is effectively Ignored, without actually marking it as
