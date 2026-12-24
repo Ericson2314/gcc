@@ -6,7 +6,7 @@
  *                                                                          *
  *                          C Implementation File                           *
  *                                                                          *
- *          Copyright (C) 1992-2026, Free Software Foundation, Inc.         *
+ *         Copyright (C) 1992-2026, Free Software Foundation, Inc.          *
  *                                                                          *
  * GNAT is free software;  you can  redistribute it  and/or modify it under *
  * terms of the  GNU General Public License as published  by the Free Soft- *
@@ -2206,7 +2206,8 @@ gnat_build_constructor (tree type, vec<constructor_elt, va_gc> *v)
     v->qsort (compare_elmt_bitpos);
 
   result = build_constructor (type, v);
-  CONSTRUCTOR_NO_CLEARING (result) = 1;
+  CONSTRUCTOR_NO_CLEARING (result)
+    = flag_zero_init_padding_bits != ZERO_INIT_PADDING_BITS_ALL;
   TREE_CONSTANT (result) = TREE_STATIC (result) = allconstant;
   TREE_SIDE_EFFECTS (result) = side_effects;
   TREE_READONLY (result) = TYPE_READONLY (type) || read_only || allconstant;

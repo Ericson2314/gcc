@@ -28,6 +28,9 @@ along with GCC; see the file COPYING3.  If not see
 #include "gimple.h"
 #include "cfghooks.h"
 #include "cfgloop.h"
+#include "cfgcleanup.h"
+#include "cfganal.h"
+#include "lcm.h"
 #include "df.h"
 #include "tm_p.h"
 #include "stringpool.h"
@@ -1042,7 +1045,7 @@ gen_gpr_to_xmm_move_src (enum machine_mode vmode, rtx gpr)
 				 CONST0_RTX (GET_MODE_INNER (vmode)));
     default:
       return gen_rtx_VEC_MERGE (vmode, gen_rtx_VEC_DUPLICATE (vmode, gpr),
-				CONST0_RTX (vmode), GEN_INT (HOST_WIDE_INT_1U));
+				CONST0_RTX (vmode), const1_rtx);
     }
 }
 
@@ -1080,7 +1083,7 @@ scalar_chain::make_vector_copies (rtx_insn *insn, rtx reg)
 	  emit_insn (gen_sse4_1_pinsrd (gen_rtx_SUBREG (V4SImode, vreg, 0),
 					gen_rtx_SUBREG (V4SImode, vreg, 0),
 					gen_rtx_SUBREG (SImode, reg, 4),
-					GEN_INT (2)));
+					const2_rtx));
 	}
       else
 	{
@@ -2777,7 +2780,8 @@ timode_scalar_to_vector_candidate_p (rtx_insn *insn)
 }
 
 /* For a register REGNO, scan instructions for its defs and uses.
-   Put REGNO in REGS if a def or use isn't in CANDIDATES.  */
+   Put REGNO in REGS if a def or use isn't in CANDIDATES, or if a use
+   has no reaching def.  */
 
 static void
 timode_check_non_convertible_regs (bitmap candidates, bitmap regs,
@@ -2808,9 +2812,11 @@ timode_check_non_convertible_regs (bitmap candidates, bitmap regs,
        ref;
        ref = DF_REF_NEXT_REG (ref))
     {
-      /* Debug instructions are skipped.  */
+      /* Debug instructions are skipped.  A use with no reaching def is
+	 in a different chain than the def.  */
       if (NONDEBUG_INSN_P (DF_REF_INSN (ref))
-	  && !bitmap_bit_p (candidates, DF_REF_INSN_UID (ref)))
+	  && (!bitmap_bit_p (candidates, DF_REF_INSN_UID (ref))
+	      || !DF_REF_CHAIN (ref)))
 	{
 	  if (dump_file)
 	    fprintf (dump_file,
@@ -3339,7 +3345,7 @@ rest_of_insert_endbr_and_patchable_area (bool need_endbr,
 
 	      endbr = gen_nop_endbr ();
 	      emit_insn_after_setloc (endbr, call_insn,
-				     INSN_LOCATION (call_insn));
+				      call_insn->location ());
 	      continue;
 	    }
 
@@ -3472,6 +3478,10 @@ struct redundant_pattern
 {
   /* Bitmap of basic blocks with broadcast instructions.  */
   auto_bitmap bbs;
+  /* Bitmap of basic blocks with more than one broadcast instruction.  */
+  auto_bitmap multi_bbs;
+  /* Bitmap of basic blocks where LCM places the broadcast.  */
+  auto_bitmap lcm_bbs;
   /* Bitmap of broadcast instructions.  */
   auto_bitmap insns;
   /* The broadcast inner scalar.  */
@@ -3507,11 +3517,14 @@ struct redundant_pattern
 /* Generate a vector set, DEST = SRC, at entry of the nearest dominator
    for basic block map BBS, which is in the fake loop that contains the
    whole function, so that there is only a single vector set in the
-   whole function.  If not nullptr, LOAD is a pointer to the load.  */
+   whole function.  If not nullptr, LOAD is a pointer to the load.  If
+   not nullptr, BEFORE is an instruction in the basic block in BBS and
+   the vector set is generated before BEFORE.  */
 
 static void
 ix86_place_single_vector_set (rtx dest, rtx src, bitmap bbs,
-			      redundant_pattern *load = nullptr)
+			      redundant_pattern *load = nullptr,
+			      rtx_insn *before = nullptr)
 {
   basic_block bb = nearest_common_dominator_for_set (CDI_DOMINATORS, bbs);
   /* For X86_CSE_VEC_DUP and X86_CSE_CONST_VECTOR, don't place the vector
@@ -3556,15 +3569,19 @@ ix86_place_single_vector_set (rtx dest, rtx src, bitmap bbs,
     }
   rtx set = gen_rtx_SET (dest, src);
 
-  rtx_insn *insn = BB_HEAD (bb);
-  while (insn && !NONDEBUG_INSN_P (insn))
+  rtx_insn *insn = before;
+  if (!insn)
     {
-      if (insn == BB_END (bb))
+      insn = BB_HEAD (bb);
+      while (insn && !NONDEBUG_INSN_P (insn))
 	{
-	  insn = NULL;
-	  break;
+	  if (insn == BB_END (bb))
+	    {
+	      insn = NULL;
+	      break;
+	    }
+	  insn = NEXT_INSN (insn);
 	}
-      insn = NEXT_INSN (insn);
     }
 
   rtx_insn *set_insn;
@@ -3601,7 +3618,7 @@ ix86_place_single_vector_set (rtx dest, rtx src, bitmap bbs,
 	 (vec_duplicate:V4SI (reg:SI 99))
 
        */
-      rtx inner_scalar = load->val;
+      rtx inner_scalar = copy_rtx (load->val);
       /* Set the source in (vec_duplicate:V4SI (reg:SI 99)).  */
       rtx reg = XEXP (src, 0);
       machine_mode reg_mode = GET_MODE (reg);
@@ -3634,6 +3651,167 @@ ix86_place_single_vector_set (rtx dest, rtx src, bitmap bbs,
 	  fprintf (dump_file, "\n");
 	}
     }
+}
+
+/* Run LCM on broadcasts of nonzero constants in LOADS and record in
+   LCM_BBS of each broadcast the basic blocks where it is placed: each
+   basic block whose broadcast isn't redundant, if a redundant broadcast
+   uses it or the basic block has more than one broadcast, and a basic
+   block on each edge which needs a new broadcast.  Other broadcasts
+   which aren't redundant are left unchanged.  A loop header and a basic
+   block with an abnormal predecessor kill all broadcasts so that a
+   broadcast is neither placed outside of its loop, to avoid extra
+   spills, nor kept live across loop iterations, nor inserted on an
+   abnormal edge.  */
+
+static void
+ix86_lcm_vector_sets (vec<redundant_pattern *> &loads)
+{
+  auto_vec<redundant_pattern *> lcm_loads;
+  redundant_pattern *load;
+  unsigned int i, id;
+  bitmap_iterator bi;
+
+  FOR_EACH_VEC_ELT (loads, i, load)
+    if (load->kind == X86_CSE_VEC_DUP
+	&& !load->def_insn
+	&& load->val != const0_rtx
+	&& load->count >= load->threshold)
+      lcm_loads.safe_push (load);
+
+  if (lcm_loads.is_empty ())
+    return;
+
+  unsigned int n_bbs = last_basic_block_for_fn (cfun);
+  unsigned int n_exprs = lcm_loads.length ();
+  sbitmap *transp = sbitmap_vector_alloc (n_bbs, n_exprs);
+  sbitmap *comp = sbitmap_vector_alloc (n_bbs, n_exprs);
+  sbitmap *antloc = sbitmap_vector_alloc (n_bbs, n_exprs);
+  sbitmap *kill = sbitmap_vector_alloc (n_bbs, n_exprs);
+  bitmap_vector_ones (transp, n_bbs);
+  bitmap_vector_clear (comp, n_bbs);
+
+  FOR_EACH_VEC_ELT (lcm_loads, i, load)
+    EXECUTE_IF_SET_IN_BITMAP (load->bbs, 0, id, bi)
+      bitmap_set_bit (comp[id], i);
+
+  mark_dfs_back_edges ();
+  basic_block bb;
+  edge e;
+  edge_iterator ei;
+  FOR_EACH_BB_FN (bb, cfun)
+    FOR_EACH_EDGE (e, ei, bb->preds)
+      if (e->flags & (EDGE_DFS_BACK | EDGE_ABNORMAL))
+	{
+	  bitmap_clear (transp[bb->index]);
+	  break;
+	}
+
+  for (id = 0; id < n_bbs; id++)
+    {
+      bitmap_and (antloc[id], comp[id], transp[id]);
+      bitmap_not (kill[id], transp[id]);
+    }
+
+  /* Without an edge to the exit block, a basic block without successors
+     anticipates every broadcast.  */
+  add_noreturn_fake_exit_edges ();
+  sbitmap *insert, *del;
+  edge_list *edges = pre_edge_lcm (n_exprs, transp, comp, antloc, kill,
+				   &insert, &del);
+  sbitmap_vector_free (transp);
+  sbitmap_vector_free (comp);
+  sbitmap_vector_free (antloc);
+  sbitmap_vector_free (kill);
+
+  FOR_EACH_VEC_ELT (lcm_loads, i, load)
+    {
+      hash_set<edge> insert_edges;
+      for (int j = 0; j < NUM_EDGES (edges); j++)
+	if (bitmap_bit_p (insert[j], i))
+	  insert_edges.add (INDEX_EDGE (edges, j));
+
+      /* Walk backward from each redundant broadcast, stopping at edges
+	 which need a new broadcast and at basic blocks with a broadcast.
+	 A basic block reached this way whose broadcast isn't redundant
+	 provides the redundant broadcast.  */
+      auto_vec<basic_block> worklist;
+      auto_bitmap visited;
+      EXECUTE_IF_SET_IN_BITMAP (load->bbs, 0, id, bi)
+	if (bitmap_bit_p (del[id], i))
+	  worklist.safe_push (BASIC_BLOCK_FOR_FN (cfun, id));
+      while (!worklist.is_empty ())
+	{
+	  bb = worklist.pop ();
+	  FOR_EACH_EDGE (e, ei, bb->preds)
+	    {
+	      if (insert_edges.contains (e))
+		continue;
+	      if (!bitmap_bit_p (load->bbs, e->src->index))
+		{
+		  if (bitmap_set_bit (visited, e->src->index))
+		    worklist.safe_push (e->src);
+		}
+	      else if (!bitmap_bit_p (del[e->src->index], i))
+		bitmap_set_bit (load->lcm_bbs, e->src->index);
+	    }
+	}
+
+      /* Leave a broadcast which isn't redundant unchanged if it doesn't
+	 provide a redundant broadcast and it is the only broadcast in
+	 its basic block.  */
+      auto_bitmap unchanged;
+      EXECUTE_IF_SET_IN_BITMAP (load->bbs, 0, id, bi)
+	if (!bitmap_bit_p (del[id], i) && !bitmap_bit_p (load->lcm_bbs, id))
+	  {
+	    if (bitmap_bit_p (load->multi_bbs, id))
+	      bitmap_set_bit (load->lcm_bbs, id);
+	    else
+	      bitmap_set_bit (unchanged, id);
+	  }
+      rtx_insn *insn;
+      EXECUTE_IF_SET_IN_BITMAP (unchanged, 0, id, bi)
+	FOR_BB_INSNS (BASIC_BLOCK_FOR_FN (cfun, id), insn)
+	  bitmap_clear_bit (load->insns, INSN_UID (insn));
+      bitmap_and_compl_into (load->bbs, unchanged);
+
+      /* Recompute the number and the widest size of the remaining
+	 broadcasts.  */
+      load->count = 0;
+      load->size = 0;
+      EXECUTE_IF_SET_IN_BITMAP (load->insns, 0, id, bi)
+	{
+	  rtx dest = SET_DEST (single_set (DF_INSN_UID_GET (id)->insn));
+	  load->count++;
+	  if (load->size < GET_MODE_SIZE (GET_MODE (dest)))
+	    load->size = GET_MODE_SIZE (GET_MODE (dest));
+	}
+
+      /* The remaining broadcasts aren't replaced if there are too few of
+	 them.  Don't place any broadcast then.  */
+      if (load->count < load->threshold)
+	{
+	  bitmap_clear (load->lcm_bbs);
+	  continue;
+	}
+
+      for (int j = 0; j < NUM_EDGES (edges); j++)
+	if (bitmap_bit_p (insert[j], i))
+	  {
+	    e = INDEX_EDGE (edges, j);
+	    if (dump_file)
+	      fprintf (dump_file,
+		       "\nLCM insert: broadcast on edge %d -> %d\n",
+		       e->src->index, e->dest->index);
+	    bb = single_pred_p (e->dest) ? e->dest : split_edge (e);
+	    bitmap_set_bit (load->lcm_bbs, bb->index);
+	  }
+    }
+
+  remove_fake_exit_edges ();
+  free_edge_list (edges);
+  sbitmap_vector_free (insert);
+  sbitmap_vector_free (del);
 }
 
 /* At entry of the nearest common dominator for basic blocks with
@@ -3750,8 +3928,7 @@ remove_partial_avx_dependency (void)
 
 	  /* Change source to vector mode.  */
 	  src = gen_rtx_VEC_DUPLICATE (dest_vecmode, src);
-	  src = gen_rtx_VEC_MERGE (dest_vecmode, src, zero,
-				   GEN_INT (HOST_WIDE_INT_1U));
+	  src = gen_rtx_VEC_MERGE (dest_vecmode, src, zero, const1_rtx);
 	  /* Change destination to vector mode.  */
 	  rtx vec = gen_reg_rtx (dest_vecmode);
 	  /* Generate an XMM vector SET.  */
@@ -3956,6 +4133,9 @@ replace_vector_const (machine_mode vector_mode, rtx vector_const,
 	{
 	  dest = gen_lowpart (scalar_mode, dest);
 	  SET_DEST (set) = dest;
+	  /* SET_SRC is now the constant itself, so any REG_EQUAL or
+	     REG_EQUIV note is redundant (PR target/128690).  */
+	  remove_reg_equal_equiv_notes (insn, true);
 	}
       /* Drop possible dead definitions.  */
       PATTERN (insn) = set;
@@ -4350,69 +4530,147 @@ replace_tls_call (rtx src, auto_bitmap &tls_call_insns,
     }
 }
 
-/* Return the basic block which dominates all basic blocks which set
-   hard register REGNO used in basic block BB.  */
+/* Return true if a TLS call with ABI clobbers hard register REGNO, even
+   partly.  Fixed registers count, since -ffixed-REG doesn't stop REGNO
+   from holding an argument or a register variable.  Global registers
+   and the stack pointer don't.  AX and DI (AX, CX and DX for 32-bit)
+   always count, since the TLS patterns set them.  */
 
-static basic_block
-ix86_get_dominator_for_reg (unsigned int regno, basic_block bb)
+static bool
+ix86_tls_call_clobbers_reg_p (const predefined_function_abi &abi,
+			      unsigned int regno)
 {
-  basic_block set_bb;
-  auto_bitmap set_bbs;
-
-  /* Get all BBs which set REGNO and dominate the current BB from all
-     DEFs of REGNO.  */
-  for (df_ref def = DF_REG_DEF_CHAIN (regno);
-       def;
-       def = DF_REF_NEXT_REG (def))
-    if (!DF_REF_IS_ARTIFICIAL (def)
-	&& !DF_REF_FLAGS_IS_SET (def, DF_REF_MAY_CLOBBER)
-	&& !DF_REF_FLAGS_IS_SET (def, DF_REF_MUST_CLOBBER))
-      {
-	set_bb = DF_REF_BB (def);
-	if (dominated_by_p (CDI_DOMINATORS, bb, set_bb))
-	  bitmap_set_bit (set_bbs, set_bb->index);
-      }
-
-  bb = nearest_common_dominator_for_set (CDI_DOMINATORS, set_bbs);
-  return bb;
+  if (regno == AX_REG
+      || (TARGET_64BIT
+	  ? regno == DI_REG
+	  : (regno == CX_REG || regno == DX_REG)))
+    return true;
+  return (abi.clobbers_at_least_part_of_reg_p (regno)
+	  && !global_regs[regno]
+	  && regno != STACK_POINTER_REGNUM);
 }
 
-/* Mark FLAGS register as live in DATA, a bitmap of live caller-saved
-   registers, if DEST is FLAGS register.  */
+/* Data for ix86_check_tls_live_set.  */
+struct tls_live_set_data
+{
+  bitmap live;			/* Live registers clobbered by the TLS call.  */
+  const predefined_function_abi *abi;	/* nullptr for TLSDESC.  */
+};
+
+/* note_stores callback.  Mark FLAGS and, if ABI isn't nullptr, the
+   registers clobbered by the TLS call as live when they are set.  */
 
 static void
-ix86_check_flags_reg (rtx dest, const_rtx x, void *data)
+ix86_check_tls_live_set (rtx dest, const_rtx x, void *data)
 {
+  /* Nothing is live after a CLOBBER.  */
   if (GET_CODE (x) == CLOBBER)
     return;
 
-  auto_bitmap *live_caller_saved_regs = (auto_bitmap *) data;
-  if (REG_P (dest) && REGNO (dest) == FLAGS_REG)
-    bitmap_set_bit (*live_caller_saved_regs, FLAGS_REG);
+  /* A SUBREG store leaves the rest of the register live.  */
+  if (SUBREG_P (dest))
+    dest = SUBREG_REG (dest);
+
+  if (!REG_P (dest) || !HARD_REGISTER_P (dest))
+    return;
+
+  auto *d = (tls_live_set_data *) data;
+  for (unsigned int i = REGNO (dest); i < END_REGNO (dest); i++)
+    if (i == FLAGS_REG
+	|| (d->abi && ix86_tls_call_clobbers_reg_p (*d->abi, i)))
+      bitmap_set_bit (d->live, i);
 }
 
-/* Emit a TLS_SET instruction of KIND in basic block BB.   Store the
-   insertion point in *BEFORE_P for emit_insn_before or in *AFTER_P
-   for emit_insn_after.  UPDATED_GNU_TLS_INSNS contains instructions
-   which replace the GNU TLS instructions.  UPDATED_GNU2_TLS_INSNS
-   contains instructions which replace the GNU2 TLS instructions.  */
+/* Add to LIVE the registers clobbered by the TLS call which are defined
+   at the top of BB, like the EH data registers of a landing pad, and are
+   used in BB or live out of it.  They aren't in DF_LIVE_IN or DF_LR_IN.
+   UPDATED_GNU_TLS_INSNS contains instructions which replace the GNU TLS
+   instructions.  */
 
-static rtx_insn *
-ix86_emit_tls_call (rtx tls_set, x86_cse_kind kind, basic_block bb,
-		    rtx_insn **before_p, rtx_insn **after_p,
-		    auto_bitmap &updated_gnu_tls_insns,
-		    auto_bitmap &updated_gnu2_tls_insns)
+static void
+ix86_add_tls_at_top_live_regs (basic_block bb,
+			       const predefined_function_abi &tls_abi,
+			       bitmap live,
+			       const_bitmap updated_gnu_tls_insns)
 {
-  rtx_insn *tls_insn;
+  auto_bitmap at_top_defs;
+  df_ref def;
+  FOR_EACH_ARTIFICIAL_DEF (def, bb->index)
+    if (DF_REF_FLAGS (def) & DF_REF_AT_TOP)
+      {
+	unsigned int regno = DF_REF_REGNO (def);
+	if (ix86_tls_call_clobbers_reg_p (tls_abi, regno))
+	  bitmap_set_bit (at_top_defs, regno);
+      }
 
+  if (bitmap_empty_p (at_top_defs))
+    return;
+
+  rtx_insn *insn;
+  FOR_BB_INSNS (bb, insn)
+    {
+      if (!NONDEBUG_INSN_P (insn))
+	continue;
+      /* The TLS call goes no later than INSN, where the original TLS
+	 call clobbered these registers anyway.  */
+      if (bitmap_bit_p (updated_gnu_tls_insns, INSN_UID (insn)))
+	{
+	  bitmap_clear (at_top_defs);
+	  break;
+	}
+      df_insn_info *info = DF_INSN_UID_SAFE_GET (INSN_UID (insn));
+      if (!info)
+	continue;
+      df_ref ref;
+      FOR_EACH_INSN_INFO_USE (ref, info)
+	{
+	  unsigned int regno = DF_REF_REGNO (ref);
+	  if (bitmap_clear_bit (at_top_defs, regno))
+	    bitmap_set_bit (live, regno);
+	}
+      FOR_EACH_INSN_INFO_DEF (ref, info)
+	if (!(DF_REF_FLAGS (ref)
+	      & (DF_REF_PARTIAL | DF_REF_CONDITIONAL | DF_REF_MAY_CLOBBER)))
+	  bitmap_clear_bit (at_top_defs, DF_REF_REGNO (ref));
+      if (bitmap_empty_p (at_top_defs))
+	break;
+    }
+
+  if (!bitmap_empty_p (at_top_defs))
+    {
+      bitmap out = df_live ? DF_LIVE_OUT (bb) : DF_LR_OUT (bb);
+      bitmap_and_into (at_top_defs, out);
+      bitmap_ior_into (live, at_top_defs);
+    }
+}
+
+/* Find where to insert a TLS_SET instruction of KIND in BB, or in a
+   dominator of BB if the registers clobbered by the TLS instruction
+   don't die in BB.  Store the insertion point in *BEFORE_P for
+   emit_insn_before or in *AFTER_P for emit_insn_after.  Return false if
+   there is none, i.e. the search reaches the entry block.
+   UPDATED_GNU_TLS_INSNS contains instructions which replace the GNU TLS
+   instructions.  UPDATED_GNU2_TLS_INSNS contains instructions which
+   replace the GNU2 TLS instructions.  */
+
+static bool
+ix86_find_tls_call_point (x86_cse_kind kind, basic_block bb,
+			  rtx_insn **before_p, rtx_insn **after_p,
+			  auto_bitmap &updated_gnu_tls_insns,
+			  auto_bitmap &updated_gnu2_tls_insns)
+{
   do
     {
+      /* The search reached the entry block.  */
+      if (!bb || bb == ENTRY_BLOCK_PTR_FOR_FN (cfun))
+	return false;
+
       rtx_insn *insn = BB_HEAD (bb);
       while (insn && !NONDEBUG_INSN_P (insn))
 	{
 	  if (insn == BB_END (bb))
 	    {
-	      /* This must be the beginning basic block:
+	      /* This can be the beginning basic block:
 
 		 (note 4 0 2 2 [bb 2] NOTE_INSN_BASIC_BLOCK)
 		 (note 2 4 26 2 NOTE_INSN_FUNCTION_BEG)
@@ -4434,15 +4692,10 @@ ix86_emit_tls_call (rtx tls_set, x86_cse_kind kind, basic_block bb,
 		 (note 349 348 436 45 [bb 45] NOTE_INSN_BASIC_BLOCK)
 		 (note 436 349 362 45 NOTE_INSN_DELETED)
 
+		 or a basic block ending with any other note, e.g.
+		 NOTE_INSN_DELETED_LABEL.
+
 	       */
-	      gcc_assert (DEBUG_INSN_P (insn)
-			  || (NOTE_P (insn)
-			      && ((NOTE_KIND (insn)
-				   == NOTE_INSN_FUNCTION_BEG)
-				  || (NOTE_KIND (insn)
-				      == NOTE_INSN_DELETED)
-				  || (NOTE_KIND (insn)
-				      == NOTE_INSN_BASIC_BLOCK))));
 	      insn = NULL;
 	      break;
 	    }
@@ -4462,6 +4715,7 @@ ix86_emit_tls_call (rtx tls_set, x86_cse_kind kind, basic_block bb,
 	bitmap_set_bit (live_caller_saved_regs, FLAGS_REG);
 
       unsigned int i;
+      unsigned int drap_live_out = INVALID_REGNUM;
 
       /* Get all live caller-saved registers for TLS_GD and TLS_LD_BASE
 	 instructions.  */
@@ -4470,10 +4724,11 @@ ix86_emit_tls_call (rtx tls_set, x86_cse_kind kind, basic_block bb,
 	  const predefined_function_abi &tls_abi
 	    = ix86_tls_get_addr_abi ();
 	  for (i = 0; i < FIRST_PSEUDO_REGISTER; i++)
-	    if (tls_abi.clobbers_full_reg_p (i)
-		&& !fixed_regs[i]
+	    if (ix86_tls_call_clobbers_reg_p (tls_abi, i)
 		&& bitmap_bit_p (in, i))
 	      bitmap_set_bit (live_caller_saved_regs, i);
+	  ix86_add_tls_at_top_live_regs (bb, tls_abi, live_caller_saved_regs,
+					 updated_gnu_tls_insns);
 	  if (df_live && crtl->drap_reg)
 	    {
 	      /* DRAP has no reaching definition at this point, so df_live drops
@@ -4482,18 +4737,24 @@ ix86_emit_tls_call (rtx tls_set, x86_cse_kind kind, basic_block bb,
 		 DF_LR_IN per-block rather than treating it as live whenever
 		 crtl->drap_reg is set.  */
 	      i = REGNO (crtl->drap_reg);
-	      if (bitmap_bit_p (DF_LR_IN (bb), i))
-		bitmap_set_bit (live_caller_saved_regs, i);
+	      if (ix86_tls_call_clobbers_reg_p (tls_abi, i)
+		  && bitmap_bit_p (DF_LR_IN (bb), i))
+		{
+		  bitmap_set_bit (live_caller_saved_regs, i);
+		  /* DRAP isn't in DF_LIVE_OUT either, so its REG_DEAD
+		     note in BB is wrong if later blocks use it.  Ignore
+		     it then.  */
+		  if (bitmap_bit_p (DF_LR_OUT (bb), i)
+		      && !bitmap_bit_p (DF_LIVE_OUT (bb), i))
+		    drap_live_out = i;
+		}
 	    }
 	}
 
       if (bitmap_empty_p (live_caller_saved_regs))
 	{
 	  if (insn == BB_HEAD (bb))
-	    {
-	      *before_p = insn;
-	      tls_insn = emit_insn_before (tls_set, insn);
-	    }
+	    *before_p = insn;
 	  else
 	    {
 	      /* Emit the TLS call after NOTE_INSN_FUNCTION_BEG in the
@@ -4518,48 +4779,26 @@ ix86_emit_tls_call (rtx tls_set, x86_cse_kind kind, basic_block bb,
 	       */
 	      insn = insn ? PREV_INSN (insn) : BB_END (bb);
 	      *after_p = insn;
-	      tls_insn = emit_insn_after (tls_set, insn);
 	    }
-	  return tls_insn;
+	  return true;
 	}
 
-      bool repeat = false;
-
-      /* Search for REG_DEAD notes in this basic block.  */
+      /* Search for REG_DEAD and REG_UNUSED notes in this basic block.  */
       FOR_BB_INSNS (bb, insn)
 	{
 	  if (!NONDEBUG_INSN_P (insn))
 	    continue;
 
-	  /* NB: Conditional jump is the only instruction which reads
-	     flags register and changes control flow.  We can never
-	     place the TLS call after unconditional jump.  */
-	  if (JUMP_P (insn))
-	    {
-	      /* This must be a conditional jump.  */
-	      rtx label = JUMP_LABEL (insn);
-	      if (label == nullptr
-		  || ANY_RETURN_P (label)
-		  || !(LABEL_P (label) || SYMBOL_REF_P (label)))
-		gcc_unreachable ();
-
-	      /* Place the call before all FLAGS_REG setting BBs since
-		 we can't place a call before nor after a conditional
-		 jump.  */
-	      bb = ix86_get_dominator_for_reg (FLAGS_REG, bb);
-
-	      /* Start over again.  */
-	      repeat = true;
-	      break;
-	    }
+	  /* The TLS call can't go after a jump or a throwing insn.  */
+	  if (control_flow_insn_p (insn))
+	    break;
 
 	  if (bitmap_bit_p (updated_gnu_tls_insns, INSN_UID (insn)))
 	    {
 	      /* Insert the __tls_get_addr call before INSN which
 		 replaces a __tls_get_addr call.  */
 	      *before_p = insn;
-	      tls_insn = emit_insn_before (tls_set, insn);
-	      return tls_insn;
+	      return true;
 	    }
 
 	  if (bitmap_bit_p (updated_gnu2_tls_insns, INSN_UID (insn)))
@@ -4567,56 +4806,101 @@ ix86_emit_tls_call (rtx tls_set, x86_cse_kind kind, basic_block bb,
 	      /* Mark FLAGS register as dead since FLAGS register
 		 would be clobbered by the GNU2 TLS instruction.  */
 	      bitmap_clear_bit (live_caller_saved_regs, FLAGS_REG);
+	      if (bitmap_empty_p (live_caller_saved_regs))
+		{
+		  *before_p = insn;
+		  return true;
+		}
 	      continue;
 	    }
 
-	  /* Check if FLAGS register is live.  */
-	  note_stores (insn, ix86_check_flags_reg,
-		       &live_caller_saved_regs);
+	  /* A register set here is live until its REG_DEAD or REG_UNUSED
+	     note.  */
+	  tls_live_set_data d
+	    = { live_caller_saved_regs,
+		kind != X86_CSE_TLSDESC ? &ix86_tls_get_addr_abi () : nullptr };
+	  note_stores (insn, ix86_check_tls_live_set, &d);
 
 	  rtx link;
 	  for (link = REG_NOTES (insn); link; link = XEXP (link, 1))
 	    if ((REG_NOTE_KIND (link) == REG_DEAD
-		 || (REG_NOTE_KIND (link) == REG_UNUSED
-		     && REGNO (XEXP (link, 0)) == FLAGS_REG))
+		 || REG_NOTE_KIND (link) == REG_UNUSED)
 		&& REG_P (XEXP (link, 0)))
 	      {
 		/* Mark the live caller-saved register as dead.  */
 		for (i = REGNO (XEXP (link, 0));
 		     i < END_REGNO (XEXP (link, 0));
 		     i++)
-		  if (i < FIRST_PSEUDO_REGISTER)
+		  if (i < FIRST_PSEUDO_REGISTER
+		      && (i != drap_live_out
+			  || REG_NOTE_KIND (link) != REG_DEAD))
 		    bitmap_clear_bit (live_caller_saved_regs, i);
 
 		if (bitmap_empty_p (live_caller_saved_regs))
 		  {
 		    *after_p = insn;
-		    tls_insn = emit_insn_after (tls_set, insn);
-		    return tls_insn;
+		    return true;
 		  }
 	      }
 	}
 
-      /* NB: Start over again for conditional jump.  */
-      if (repeat)
-	continue;
-
       gcc_assert (!bitmap_empty_p (live_caller_saved_regs));
 
-      /* If any live caller-saved registers aren't dead at the end of
-	 this basic block, get the basic block which dominates all
-	 basic blocks which set the remaining live registers.  */
-      auto_bitmap set_bbs;
-      bitmap_iterator bi;
-      unsigned int id;
-      EXECUTE_IF_SET_IN_BITMAP (live_caller_saved_regs, 0, id, bi)
-	{
-	  basic_block set_bb = ix86_get_dominator_for_reg (id, bb);
-	  bitmap_set_bit (set_bbs, set_bb->index);
-	}
-      bb = nearest_common_dominator_for_set (CDI_DOMINATORS, set_bbs);
+      /* Some clobbered registers are live at the end of BB.  Try the
+	 immediate dominator, outside of any loop.  */
+      bb = get_immediate_dominator (CDI_DOMINATORS, bb);
+      while (bb->loop_father->latch != EXIT_BLOCK_PTR_FOR_FN (cfun))
+	bb = get_immediate_dominator (CDI_DOMINATORS,
+				      bb->loop_father->header);
     }
   while (true);
+}
+
+/* Emit a TLS_SET instruction of KIND in basic block BB.  Store the
+   insertion point in *BEFORE_P for emit_insn_before or in *AFTER_P
+   for emit_insn_after.  UPDATED_GNU_TLS_INSNS contains instructions
+   which replace the GNU TLS instructions.  UPDATED_GNU2_TLS_INSNS
+   contains instructions which replace the GNU2 TLS instructions.  */
+
+static rtx_insn *
+ix86_emit_tls_call (rtx tls_set, x86_cse_kind kind, basic_block bb,
+		    rtx_insn **before_p, rtx_insn **after_p,
+		    auto_bitmap &updated_gnu_tls_insns,
+		    auto_bitmap &updated_gnu2_tls_insns)
+{
+  /* x86_cse checked this before replacing the TLS instructions.  */
+  if (!ix86_find_tls_call_point (kind, bb, before_p, after_p,
+				 updated_gnu_tls_insns,
+				 updated_gnu2_tls_insns))
+    gcc_unreachable ();
+
+  return (*before_p
+	  ? emit_insn_before (tls_set, *before_p)
+	  : emit_insn_after (tls_set, *after_p));
+}
+
+/* Return true if KIND is a TLS call kind.  */
+
+static bool
+ix86_tls_cse_kind_p (x86_cse_kind kind)
+{
+  return (kind == X86_CSE_TLS_GD
+	  || kind == X86_CSE_TLS_LD_BASE
+	  || kind == X86_CSE_TLSDESC);
+}
+
+/* Return the block for the single TLS call of BBS: their nearest common
+   dominator, moved out of any loop.  */
+
+static basic_block
+ix86_tls_call_bb (auto_bitmap &bbs)
+{
+  basic_block bb = nearest_common_dominator_for_set (CDI_DOMINATORS, bbs);
+  while (bb->loop_father->latch
+	 != EXIT_BLOCK_PTR_FOR_FN (cfun))
+    bb = get_immediate_dominator (CDI_DOMINATORS,
+				  bb->loop_father->header);
+  return bb;
 }
 
 /* Generate a TLS call of KIND with VAL and copy the call result to DEST,
@@ -4635,11 +4919,7 @@ ix86_place_single_tls_call (rtx dest, rtx val, x86_cse_kind kind,
 			    auto_bitmap &updated_gnu2_tls_insns,
 			    rtx tlsdesc_set = nullptr)
 {
-  basic_block bb = nearest_common_dominator_for_set (CDI_DOMINATORS, bbs);
-  while (bb->loop_father->latch
-	 != EXIT_BLOCK_PTR_FOR_FN (cfun))
-    bb = get_immediate_dominator (CDI_DOMINATORS,
-				  bb->loop_father->header);
+  basic_block bb = ix86_tls_call_bb (bbs);
 
   rtx rax = nullptr, rdi;
   rtx eqv = nullptr;
@@ -5001,6 +5281,12 @@ pass_x86_cse::candidate_vector_p (rtx set, rtx_insn *insn)
   if (!VECTOR_MODE_P (mode))
     return false;
 
+  /* Skip vector modes wider than a single vector register like
+     register pair, since there is no move pattern for the
+     corresponding vector mode.  */
+  if (GET_MODE_SIZE (mode) > 64)
+    return false;
+
   /* Skip non-vector load instruction.  */
   if (!REG_P (dest) && !SUBREG_P (dest))
     return false;
@@ -5025,7 +5311,9 @@ pass_x86_cse::candidate_vector_p (rtx set, rtx_insn *insn)
 
    NB: We want to generate a pattern, which is executed only once, to
    cover the whole function.  The LCM algorithm isn't appropriate here
-   since it may place a pattern inside the loop.  */
+   since it may place a pattern inside the loop.  The exception is
+   broadcasts of nonzero constants, which are placed by LCM so that
+   they aren't executed on paths without them.  */
 
 unsigned int
 pass_x86_cse::x86_cse (void)
@@ -5040,6 +5328,9 @@ pass_x86_cse::x86_cse (void)
   auto_bitmap updated_gnu_tls_insns;
   auto_bitmap updated_gnu2_tls_insns;
   auto_bitmap call_bbs;
+
+  /* pre_edge_lcm requires all blocks to be reachable.  */
+  delete_unreachable_blocks ();
 
   df_set_flags (DF_DEFER_INSN_RESCAN);
 
@@ -5121,8 +5412,10 @@ pass_x86_cse::x86_cse (void)
 		    && load->size < GET_MODE_SIZE (mode))
 		  load->size = GET_MODE_SIZE (mode);
 
-		/* Record the basic block.  */
-		bitmap_set_bit (load->bbs, bb->index);
+		/* Record the basic block and if it has more than one
+		   instruction.  */
+		if (!bitmap_set_bit (load->bbs, bb->index))
+		  bitmap_set_bit (load->multi_bbs, bb->index);
 
 		/* Increment the count.  */
 		load->count++;
@@ -5166,6 +5459,71 @@ pass_x86_cse::x86_cse (void)
 	  loads.safe_push (load);
 	}
     }
+
+  ix86_lcm_vector_sets (loads);
+
+  /* Placing the TLS calls needs up-to-date REG notes and live
+     registers.  late_combine drops notes, and rpad can split blocks
+     without updating the live registers.  */
+  FOR_EACH_VEC_ELT (loads, i, load)
+    if (load->count >= load->threshold
+	&& ix86_tls_cse_kind_p (load->kind))
+      {
+	df_note_add_problem ();
+	df_analyze ();
+	df_remove_problem (df_note);
+	break;
+      }
+
+  /* Replacing the TLS calls can't be undone, so first check that each
+     TLS load has a place for its single call, and keep the original
+     calls of a load which has none.  The original TLS instructions
+     stand in for their replacements.  */
+  bool analysis_p = false;
+  bool rejected;
+  do
+    {
+      auto_bitmap gnu_tls_insns;
+      auto_bitmap gnu2_tls_insns;
+
+      FOR_EACH_VEC_ELT (loads, i, load)
+	if (load->count >= load->threshold
+	    && ix86_tls_cse_kind_p (load->kind))
+	  {
+	    if (load->kind == X86_CSE_TLSDESC)
+	      bitmap_ior_into (gnu2_tls_insns, load->insns);
+	    else
+	      bitmap_ior_into (gnu_tls_insns, load->insns);
+	  }
+
+      rejected = false;
+      FOR_EACH_VEC_ELT (loads, i, load)
+	if (load->count >= load->threshold
+	    && ix86_tls_cse_kind_p (load->kind))
+	  {
+	    if (!analysis_p)
+	      {
+		calculate_dominance_info (CDI_DOMINATORS);
+		loop_optimizer_init (AVOID_CFG_MODIFICATIONS);
+		analysis_p = true;
+	      }
+
+	    rtx_insn *before = nullptr;
+	    rtx_insn *after = nullptr;
+	    if (!ix86_find_tls_call_point (load->kind,
+					   ix86_tls_call_bb (load->bbs),
+					   &before, &after,
+					   gnu_tls_insns, gnu2_tls_insns))
+	      {
+		if (dump_file)
+		  fprintf (dump_file, "\nNo place for a single TLS call;"
+			   " keep the original TLS calls\n");
+		load->count = 0;
+		rejected = true;
+	      }
+	  }
+    }
+  while (rejected);
 
   bool replaced = false;
   FOR_EACH_VEC_ELT (loads, i, load)
@@ -5336,9 +5694,12 @@ pass_x86_cse::x86_cse (void)
       auto_vec<rtx_insn *> control_flow_insns;
 
       /* (Re-)discover loops so that bb->loop_father can be used in the
-	 analysis below.  */
-      calculate_dominance_info (CDI_DOMINATORS);
-      loop_optimizer_init (AVOID_CFG_MODIFICATIONS);
+	 analysis below, unless already done for the TLS calls.  */
+      if (!analysis_p)
+	{
+	  calculate_dominance_info (CDI_DOMINATORS);
+	  loop_optimizer_init (AVOID_CFG_MODIFICATIONS);
+	}
 
       FOR_EACH_VEC_ELT (loads, i, load)
 	if (load->count >= load->threshold)
@@ -5405,8 +5766,9 @@ pass_x86_cse::x86_cse (void)
 		  break;
 		case X86_CSE_CONST_VECTOR:
 		case X86_CSE_VEC_DUP:
-		  /* Keep redundant constant integer load.  */
-		  if (!load->broadcast_reg)
+		  /* Keep redundant constant integer load.  Skip broadcast
+		     placed by LCM.  */
+		  if (!load->broadcast_reg || !bitmap_empty_p (load->lcm_bbs))
 		    break;
 		  /* FALLTHRU */
 		case X86_CSE_CONST0_VECTOR:
@@ -5417,6 +5779,42 @@ pass_x86_cse::x86_cse (void)
 						load);
 		  break;
 		}
+	  }
+
+      /* Place broadcasts selected by LCM at entry of each basic block
+	 in LCM_BBS or, if there is a call before the first instruction
+	 which uses the broadcast in the basic block, before that
+	 instruction so that the broadcast isn't live across the call.
+	 Each placement sets its own inner scalar register so that the
+	 scalar has a single definition and IRA can record its REG_EQUIV
+	 constant.  */
+      bitmap_iterator bi;
+      unsigned int id;
+      FOR_EACH_VEC_ELT (loads, i, load)
+	EXECUTE_IF_SET_IN_BITMAP (load->lcm_bbs, 0, id, bi)
+	  {
+	    auto_bitmap bbs;
+	    bitmap_set_bit (bbs, id);
+	    rtx src = copy_rtx (load->broadcast_source);
+	    gcc_checking_assert (GET_CODE (src) == VEC_DUPLICATE
+				 && REG_P (XEXP (src, 0)));
+	    XEXP (src, 0) = gen_reg_rtx (GET_MODE (XEXP (src, 0)));
+	    rtx_insn *before = nullptr;
+	    bool call_p = false;
+	    FOR_BB_INSNS (BASIC_BLOCK_FOR_FN (cfun, id), insn)
+	      if (NONDEBUG_INSN_P (insn))
+		{
+		  if (reg_mentioned_p (load->broadcast_reg, PATTERN (insn)))
+		    {
+		      if (call_p)
+			before = insn;
+		      break;
+		    }
+		  if (CALL_P (insn))
+		    call_p = true;
+		}
+	    ix86_place_single_vector_set (load->broadcast_reg, src, bbs,
+					  load, before);
 	  }
 
       loop_optimizer_finalize ();
@@ -5436,13 +5834,19 @@ pass_x86_cse::x86_cse (void)
 		rtl_make_eh_edge (NULL, bb, BB_END (bb));
 	      }
 	}
-
-      df_process_deferred_rescans ();
+    }
+  else if (analysis_p)
+    {
+      loop_optimizer_finalize ();
+      free_dominance_info (CDI_DOMINATORS);
     }
 
   FOR_EACH_VEC_ELT (loads, i, load)
     delete load;
 
+  /* Needed even if nothing was replaced: recomputing the REG notes can
+     change debug insns.  */
+  df_process_deferred_rescans ();
   df_clear_flags (DF_DEFER_INSN_RESCAN);
 
   timevar_pop (TV_MACH_DEP);
@@ -5621,7 +6025,7 @@ make_pass_apx_nf_convert (gcc::context *ctxt)
 
 /* When a hot loop can be fit into one cacheline,
    force align the loop without considering the max skip.  */
-static void
+static void ATTRIBUTE_UNUSED
 ix86_align_loops ()
 {
   basic_block bb;
@@ -5749,7 +6153,7 @@ ix86_align_loops ()
 	  if (padding_p && detect_tight_loop_p)
 	    {
 	      emit_insn_before (gen_max_skip_align (GEN_INT (ceil_log2 (size)),
-						    GEN_INT (0)), label);
+						    const0_rtx), label);
 	      /* End of function.  */
 	      if (!tbb || tbb == EXIT_BLOCK_PTR_FOR_FN (cfun))
 		break;

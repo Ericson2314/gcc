@@ -396,8 +396,8 @@ svalue::can_merge_p (const svalue *other,
   if (auto *sym_ptr_this = maybe_get_symbolic_pointer ())
     if (auto *sym_ptr_other = other->maybe_get_symbolic_pointer ())
       {
-	auto &this_region = sym_ptr_this->get_base_region ();
-	auto &other_region = sym_ptr_other->get_base_region ();
+	auto &this_region = sym_ptr_this->get_cluster_region ();
+	auto &other_region = sym_ptr_other->get_cluster_region ();
 	/* Same base region?  Consider merger of offsets.  */
 	if (&this_region == &other_region)
 	  {
@@ -611,11 +611,11 @@ svalue::all_zeroes_p () const
   return false;
 }
 
-/* If this svalue is a pointer, attempt to determine the base region it points
-   to.  Return nullptr on any problems.  */
+/* If this svalue is a pointer, attempt to determine the cluster_region it
+   points to.  Return nullptr on any problems.  */
 
-const region *
-svalue::maybe_get_deref_base_region () const
+const cluster_region *
+svalue::maybe_get_deref_cluster_region () const
 {
   const svalue *iter = this;
   while (1)
@@ -628,7 +628,7 @@ svalue::maybe_get_deref_base_region () const
 	case SK_POINTER:
 	  {
 	    auto *ptr_sval = as_a<const pointer_svalue *> (iter);
-	    return &ptr_sval->get_base_region ();
+	    return &ptr_sval->get_cluster_region ();
 	  }
 
 	case SK_BINOP:
@@ -661,8 +661,8 @@ svalue::maybe_get_type_from_typeinfo () const
   if (auto *sym_ptr = maybe_get_symbolic_pointer ())
     if (sym_ptr->get_byte_offset ().is_zero_p ())
       {
-	auto &base_reg = sym_ptr->get_base_region ();
-	if (const decl_region *decl_reg = base_reg.dyn_cast_decl_region ())
+	auto &cluster_reg = sym_ptr->get_cluster_region ();
+	if (const decl_region *decl_reg = cluster_reg.dyn_cast_decl_region ())
 	  return TREE_TYPE (DECL_NAME (decl_reg->get_decl ()));
       }
 
@@ -751,7 +751,7 @@ pointer_svalue::key_t::operator< (const key_t &other) const
 complexity
 pointer_svalue::key_t::get_complexity () const
 {
-  return complexity::from_pair (m_ptr.get_base_region (),
+  return complexity::from_pair (m_ptr.get_cluster_region (),
 				m_ptr.get_byte_offset ());
 }
 
@@ -763,7 +763,7 @@ pointer_svalue::dump_to_pp (pretty_printer *pp, bool simple) const
   if (simple)
     {
       pp_string (pp, "&");
-      get_base_region ().dump_to_pp (pp, simple);
+      get_cluster_region ().dump_to_pp (pp, simple);
 
       auto &byte_offset = get_byte_offset ();
       if (!byte_offset.is_zero_p ())
@@ -775,7 +775,7 @@ pointer_svalue::dump_to_pp (pretty_printer *pp, bool simple) const
   else
     {
       pp_printf (pp, "POINTER_SVALUE(reg: (%i), offset: (%i))",
-		 get_base_region ().get_id (),
+		 get_cluster_region ().get_id (),
 		 get_byte_offset ().get_id ());
     }
 }
@@ -824,7 +824,7 @@ pointer_svalue::make_markup_node (symbolic::markup_context &markup_ctxt) const
       auto markup = std::make_unique<diagnostics::markup::compound_node> ();
       markup->add_child ("&");
       // TODO: parens?
-      markup->add_child (get_base_region ().make_markup_node (markup_ctxt));
+      markup->add_child (get_cluster_region ().make_markup_node (markup_ctxt));
       return markup;
     }
   return diagnostics::markup::make_text_node ("pointer_svalue");
@@ -835,7 +835,7 @@ pointer_svalue::make_markup_node (symbolic::markup_context &markup_ctxt) const
 void
 pointer_svalue::accept (visitor *v) const
 {
-  m_ptr.get_base_region ().accept (v);
+  m_ptr.get_cluster_region ().accept (v);
   v->visit_pointer_svalue (this);
 }
 
@@ -846,17 +846,17 @@ pointer_svalue::
 implicitly_live_p (symbolic::liveness_context &liveness_ctxt) const
 {
   /* Pointers into clusters that have escaped should be treated as live.  */
-  const region &base_reg = get_base_region ();
+  const cluster_region &cluster_reg = get_cluster_region ();
   const store *store = liveness_ctxt.get_model ()->get_store ();
-  if (const binding_cluster *c = store->get_cluster (&base_reg))
+  if (const binding_cluster *c = store->get_cluster (cluster_reg))
     if (c->escaped_p ())
       return true;
 
-  /* Any known-live pointer to BASE_REG in LIVENESS_CTXT allows us to
-     treat all pointers to BASE_REG as live, so that different
+  /* Any known-live pointer to CLUSTER_REG in LIVENESS_CTXT allows us to
+     treat all pointers to CLUSTER_REG as live, so that different
      (X*)ptr and (Y*)ptr are effectively the same from
      a liveness perspective.  */
-  if (liveness_ctxt.known_live_ptr_to_base_region_p (base_reg))
+  if (liveness_ctxt.known_live_ptr_to_base_region_p (cluster_reg))
     return true;
 
   return false;
@@ -1027,6 +1027,11 @@ constant_svalue::maybe_get_value_range_1 (value_range &out) const
   if (!type_can_have_value_range_p (get_type ()))
     return false;
 
+  /* Reject NaN.  */
+  if (TREE_CODE (m_cst_expr) == REAL_CST
+      && REAL_VALUE_ISNAN (TREE_REAL_CST (m_cst_expr)))
+    return false;
+
   out = value_range (m_cst_expr, m_cst_expr);
   return true;
 }
@@ -1181,16 +1186,13 @@ poisoned_svalue::accept (visitor *v) const
 
 /* Implementation of svalue::dump_to_pp vfunc for initial_svalue.  */
 
-initial_svalue::initial_svalue (symbolic::node::id_t id, tree type, const region *reg)
-: svalue (complexity (reg), id, type), m_reg (reg)
+initial_svalue::initial_svalue (symbolic::node::id_t id,
+				tree type,
+				const cluster_region &reg)
+: svalue (complexity (reg), id, type), m_cluster_reg (reg)
 {
-  gcc_assert (m_reg != nullptr);
-
-  /* Must be a base region.  */
-  gcc_assert (m_reg->base_region_p ());
-
   /* TODO(once we have a m_node_mgr):
-     assert that m_reg->region_has_meaningful_size_p (m_node_mgr) ???  */
+     assert that m_cluster_reg.region_has_meaningful_size_p (m_node_mgr) ???  */
 }
 
 void
@@ -1199,7 +1201,7 @@ initial_svalue::dump_to_pp (pretty_printer *pp, bool simple) const
   if (simple)
     {
       pp_string (pp, "INIT_VAL(");
-      m_reg->dump_to_pp (pp, simple);
+      m_cluster_reg.dump_to_pp (pp, simple);
       pp_string (pp, ")");
     }
   else
@@ -1210,7 +1212,7 @@ initial_svalue::dump_to_pp (pretty_printer *pp, bool simple) const
 	  print_quoted_type (pp, get_type ());
 	  pp_string (pp, ", ");
 	}
-      m_reg->dump_to_pp (pp, simple);
+      m_cluster_reg.dump_to_pp (pp, simple);
       pp_string (pp, ")");
     }
 }
@@ -1233,21 +1235,21 @@ add_dump_widget_children (text_art::tree_widget &w,
 			  symbolic::node_dump_state &nds) const
 {
   svalue::add_dump_widget_children (w, nds);
-  w.add_child (m_reg->make_dump_widget (nds, "m_reg"));
+  w.add_child (m_cluster_reg.make_dump_widget (nds, "m_cluster_reg"));
 }
 
 void
 initial_svalue::accept_node_visitor (symbolic::node_visitor &v) const
 {
   if (v.visit_svalue (*this))
-    m_reg->accept_node_visitor (v);
+    m_cluster_reg.accept_node_visitor (v);
 }
 
 std::unique_ptr<json::object>
 initial_svalue::to_json () const
 {
   auto obj = svalue::make_json_obj ("initial_svalue");
-  obj->set ("reg", m_reg->to_json ());
+  obj->set ("reg", m_cluster_reg.to_json ());
   return obj;
 }
 
@@ -1255,7 +1257,7 @@ std::unique_ptr<diagnostics::markup::node>
 initial_svalue::make_markup_node (symbolic::markup_context &markup_ctxt) const
 {
   // TODO: show 'initial_value()' ?
-  return m_reg->make_markup_node (markup_ctxt);
+  return m_cluster_reg.make_markup_node (markup_ctxt);
 }
 
 /* Implementation of svalue::accept vfunc for initial_svalue.  */
@@ -1263,7 +1265,7 @@ initial_svalue::make_markup_node (symbolic::markup_context &markup_ctxt) const
 void
 initial_svalue::accept (visitor *v) const
 {
-  m_reg->accept (v);
+  m_cluster_reg.accept (v);
   v->visit_initial_svalue (this);
 }
 
@@ -1280,9 +1282,9 @@ implicitly_live_p (symbolic::liveness_context &liveness_ctxt) const
      INIT_VAL(R) as still being implicitly reachable if R is in
      a popped stack frame.  */
   auto *model = liveness_ctxt.get_model ();
-  if (model->region_exists_p (m_reg))
+  if (model->region_exists_p (&m_cluster_reg))
     {
-      const svalue *reg_sval = model->get_store_value (m_reg, nullptr);
+      const svalue *reg_sval = model->get_store_value (&m_cluster_reg, nullptr);
       if (reg_sval == this)
 	return true;
     }
@@ -1291,7 +1293,7 @@ implicitly_live_p (symbolic::liveness_context &liveness_ctxt) const
      are still live, because (presumably) they're still
      live in the external caller.  */
   if (initial_value_of_param_p ())
-    if (const frame_region *frame_reg = m_reg->maybe_get_frame_region ())
+    if (const frame_region *frame_reg = m_cluster_reg.maybe_get_frame_region ())
       if (frame_reg->get_calling_frame () == nullptr)
 	return true;
 
@@ -1303,7 +1305,7 @@ implicitly_live_p (symbolic::liveness_context &liveness_ctxt) const
 bool
 initial_svalue::initial_value_of_param_p () const
 {
-  if (tree reg_decl = m_reg->maybe_get_decl ())
+  if (tree reg_decl = m_cluster_reg.maybe_get_decl ())
     if (TREE_CODE (reg_decl) == SSA_NAME)
       {
 	tree ssa_name = reg_decl;

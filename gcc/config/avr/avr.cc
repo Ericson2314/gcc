@@ -19,6 +19,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #define IN_TARGET_CODE 1
+#define INCLUDE_ALGORITHM
 
 #include "config.h"
 #include "system.h"
@@ -3066,7 +3067,7 @@ void
 avr_final_prescan_insn (rtx_insn *insn, rtx * /*operands*/,
 			int /*num_operands*/)
 {
-  avr_insn_location = LOCATION_LOCUS (INSN_LOCATION (insn));
+  avr_insn_location = LOCATION_LOCUS (insn->location ());
 
   if (avr_log.rtx_costs)
     {
@@ -3684,7 +3685,7 @@ avr_out_lpm_no_lpmx (rtx_insn *insn, rtx *xop, int *plen)
 	    {
 	      avr_asm_len ("%4lpm $ push %3 $ adiw %2,1", xop, plen, 3);
 	      avr_asm_len ("%4lpm $ mov %D0,%3", xop, plen, 2);
-	      avr_asm_len ("pop $C0", xop, plen, 1);
+	      avr_asm_len ("pop %C0", xop, plen, 1);
 	    }
 
 	  break; /* 4 */
@@ -3850,9 +3851,10 @@ avr_out_lpm (rtx_insn *insn, rtx *op, int *plen)
 		       "%4lpm %B0,%a2+", xop, plen, 2);
 
 	  if (REGNO (dest) == REG_Z - 2)
+	    // Save byte 2 in %5 before we smash Z.
 	    avr_asm_len ("%4lpm %5,%a2+" CR_TAB
-			 "%4lpm %C0,%a2" CR_TAB
-			 "mov %D0,%5", xop, plen, 3);
+			 "%4lpm %D0,%a2" CR_TAB
+			 "mov %C0,%5", xop, plen, 3);
 	  else
 	    {
 	      avr_asm_len ("%4lpm %C0,%a2+" CR_TAB
@@ -15694,7 +15696,7 @@ avr_move_fixed_operands (rtx *op, rtx *hreg, unsigned mask)
    move the contents of respective pseudos to their hard regs.  */
 
 bool
-avr_emit3_fix_outputs (rtx (*gen)(rtx,rtx,rtx), rtx *op,
+avr_emit3_fix_outputs (rtx_insn *(*gen)(rtx,rtx,rtx), rtx *op,
 		       unsigned opmask, unsigned rmask)
 {
   const int n = 3;

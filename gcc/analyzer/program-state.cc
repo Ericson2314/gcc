@@ -477,7 +477,7 @@ get_any_inherited_state_of_bit_vector (const symbolic::bit_vector &bv,
 	if (auto *baseline_bc = ubc.dyn_cast_baseline_bit_contents ())
 	  {
 	    auto &bkey = baseline_bc->get_baseline_key ();
-	    const region *reg = bkey.m_base_reg;
+	    const region *reg = bkey.m_cluster_reg;
 	    const svalue *reg_ptr = rmm.get_ptr_svalue (NULL_TREE, reg);
 	    state_machine::state_t parent_state
 	      = get_state (reg_ptr, ext_state);
@@ -827,7 +827,7 @@ sm_state_map::on_unknown_change (const symbolic::value_node &val,
 	      {
 		const region *changed_reg = init_sval->get_region ();
 		const region *changed_key = init_key->get_region ();
-		if (changed_key->get_base_region () == changed_reg)
+		if (changed_key->get_cluster_region () == changed_reg)
 		  svals_to_unset.add (key);
 	      }
 	}
@@ -1027,7 +1027,6 @@ sm_state_map::validate (const extrinsic_state &ext_state) const
   for (auto iter : m_map)
     {
       const svalue *key = iter.first;
-      state_machine::state_t state = iter.second.m_state;
       const svalue *origin = iter.second.m_origin;
 
       gcc_assert (canonicalize_svalue (key, ext_state) == key);
@@ -1386,7 +1385,7 @@ program_state::prune_for_point (exploded_graph &eg,
 		      continue;
 		    }
 
-		  new_state.m_region_model->purge_region (reg);
+		  new_state.m_region_model->purge_cluster_region (*reg);
 		  num_ssas_purged++;
 		}
 	    }
@@ -1405,8 +1404,8 @@ program_state::prune_for_point (exploded_graph &eg,
 		       so that leaks are reported at the end of the function,
 		       rather than at the last place that such a decl is
 		       referred to.  */
-		    if (!new_state.can_purge_base_region_p (eg.get_ext_state (),
-							    reg))
+		    if (!new_state.can_purge_cluster_region_p
+			   (eg.get_ext_state (), *reg))
 		      {
 			/* (currently only state maps can keep things
 			   alive).  */
@@ -1417,7 +1416,7 @@ program_state::prune_for_point (exploded_graph &eg,
 			continue;
 		      }
 
-		    new_state.m_region_model->purge_region (reg);
+		    new_state.m_region_model->purge_cluster_region (*reg);
 		    num_decls_purged++;
 		  }
 	    }
@@ -1444,14 +1443,15 @@ program_state::prune_for_point (exploded_graph &eg,
   return new_state;
 }
 
-/* Return true if there are no unpurgeable bindings within BASE_REG. */
+/* Return true if there are no unpurgeable bindings within CLUSTER_REG. */
 
 bool
-program_state::can_purge_base_region_p (const extrinsic_state &ext_state,
-					const region *base_reg) const
+program_state::
+can_purge_cluster_region_p (const extrinsic_state &ext_state,
+			    const cluster_region &cluster_reg) const
 {
   binding_cluster *cluster
-    = m_region_model->get_store ()->get_cluster (base_reg);
+    = m_region_model->get_store ()->get_cluster (cluster_reg);
   if (!cluster)
     return true;
 
@@ -1635,7 +1635,7 @@ liveness_context::set_known_liveness_for_node (const symbolic::value_node &n,
   if (is_live)
     if (auto *sval = n.dyn_cast_svalue ())
       if (auto *sym_ptr = sval->maybe_get_symbolic_pointer ())
-	m_known_base_regions.insert (&sym_ptr->get_base_region ());
+	m_known_base_regions.insert (&sym_ptr->get_cluster_region ());
 }
 
 void
@@ -1760,7 +1760,7 @@ program_state::detect_leaks (const program_state &src_state,
   for (const svalue *sval : dead_svals)
     if (auto *sym_ptr = sval->maybe_get_symbolic_pointer ())
       {
-	const region &reg = sym_ptr->get_base_region ();
+	const cluster_region &reg = sym_ptr->get_cluster_region ();
 	if (reg.get_kind () == RK_HEAP_ALLOCATED)
 	  dest_state.m_region_model->unset_dynamic_extents (&reg);
       }

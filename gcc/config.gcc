@@ -69,6 +69,11 @@
 #
 #  tm_defines		List of target macros to define for all compilations.
 #
+#  default_libc		The C library the target uses by default: glibc,
+#			uclibc, bionic or musl.  Set for GNU, Linux and
+#			uClinux targets, and a few others that share their
+#			headers; passed on as DEFAULT_LIBC in tm_defines.
+#
 #  tm_file		A list of target macro files, if different from
 #			"$cpu_type/$cpu_type.h". Usually it's constructed
 #			per target in a way like this:
@@ -235,6 +240,7 @@ target_has_targetdm=no
 target_has_targetrustm=no
 target_has_targetjitm=no
 tm_defines=
+default_libc=
 xm_defines=
 # Set this to force installation and use of collect2.
 use_collect2=
@@ -412,7 +418,7 @@ arm*-*-*)
 	cxx_target_objs="arm-c.o"
 	d_target_objs="arm-d.o"
 	extra_options="${extra_options} arm/arm-tables.opt"
-	target_gtfiles="\$(srcdir)/config/arm/arm-builtins.cc \$(srcdir)/config/arm/arm-mve-builtins.h \$(srcdir)/config/arm/arm-mve-builtins.cc"
+	target_gtfiles="\$(srcdir)/config/arm/arm-builtins.cc \$(srcdir)/config/arm/arm-builtins.h \$(srcdir)/config/arm/arm-mve-builtins.h \$(srcdir)/config/arm/arm-mve-builtins.cc"
 	;;
 avr-*-*)
 	cpu_type=avr
@@ -448,7 +454,7 @@ i[34567]86-*-* | x86_64-*-*)
 	cxx_target_objs="i386-c.o"
 	d_target_objs="i386-d.o"
 	jit_target_objs="i386-jit.o"
-	extra_objs="x86-tune-sched.o x86-tune-sched-bd.o x86-tune-sched-atom.o x86-tune-sched-core.o i386-options.o i386-builtins.o i386-expand.o i386-features.o"
+	extra_objs="x86-tune-sched.o x86-tune-sched-bd.o x86-tune-sched-atom.o x86-tune-sched-core.o i386-reg-stack.o i386-options.o i386-builtins.o i386-expand.o i386-features.o"
 	target_gtfiles="\$(srcdir)/config/i386/i386-builtins.cc \$(srcdir)/config/i386/i386-expand.cc \$(srcdir)/config/i386/i386-options.cc"
 	extra_options="${extra_options} fused-madd.opt"
 	extra_headers="cpuid.h mmintrin.h mm3dnow.h xmmintrin.h emmintrin.h
@@ -489,7 +495,11 @@ i[34567]86-*-* | x86_64-*-*)
 		       avx10_2minmaxintrin.h avx10_2copyintrin.h
 		       amxavx512intrin.h amxfp8intrin.h movrsintrin.h
 		       amxmovrsintrin.h avx512bmmintrin.h avx512bmmvlintrin.h
-		       avx10v2auxintrin.h avx10v1auxintrin.h acev1intrin.h"
+		       avx10v2auxintrin.h avx10v1auxintrin.h acev1intrin.h
+		       avx10_3int4fp4intrin.h avx10_3cvtbf16intrin.h
+		       avx10_3vpinterleaveintrin.h acev2intrin.h
+		       aceopfp16intrin.h aceopfp32intrin.h aceopfp64intrin.h
+		       avx10vpmldsabflydqintrin.h userdoitmintrin.h"
 	;;
 ia64-*-*)
 	extra_headers=ia64intrin.h
@@ -558,6 +568,7 @@ powerpc*-*-*)
 	extra_objs="rs6000-string.o rs6000-p8swap.o rs6000-logue.o"
 	extra_objs="${extra_objs} rs6000-call.o rs6000-pcrel-opt.o"
 	extra_objs="${extra_objs} rs6000-builtins.o rs6000-builtin.o"
+	extra_objs="${extra_objs} float16.o"
 	extra_headers="ppc-asm.h altivec.h htmintrin.h htmxlintrin.h"
 	extra_headers="${extra_headers} bmi2intrin.h bmiintrin.h"
 	extra_headers="${extra_headers} xmmintrin.h mm_malloc.h emmintrin.h"
@@ -780,7 +791,7 @@ sapphirerapids alderlake rocketlake eden-x2 nano nano-1000 nano-2000 nano-3000 \
 nano-x2 eden-x4 nano-x4 lujiazui yongfeng shijidadao x86-64 x86-64-v2 \
 x86-64-v3 x86-64-v4 sierraforest graniterapids graniterapids-d grandridge \
 arrowlake arrowlake-s clearwaterforest pantherlake diamondrapids novalake \
-c86-4g-m4 c86-4g-m6 c86-4g-m7 c86-4g-m8 native"
+c86-4g-m4 c86-4g-m6 c86-4g-m7 c86-4g-m8 coralrapids native"
 
 # Additional x86 processors supported by --with-cpu=.  Each processor
 # MUST be separated by exactly one space.
@@ -814,13 +825,27 @@ case ${target} in
           ;;
   esac
   case ${target} in
+      # The logic here needs to match that in
+      # config/darwin-driver.cc:darwin_find_version_from_kernel()
+      #
       # Darwin 4 to 19 correspond to macOS 10.0 to 10.15
       *-*-darwin[4-9]* | *-*-darwin1[0-9]*)
         macos_min=`expr $darwin_maj - 4`
         ;;
-      *-*-darwin2*)
-        # Darwin 20 corresponds to macOS 11, Darwin 21 to macOS 12.
+      *-*-darwin2[0-4]*)
+        # Darwin 20 corresponds to macOS 11, Darwin 21 to macOS 12,
+        # etc. until Darwin 24 == macOS 15.
         macos_maj=`expr $darwin_maj - 9`
+        def_ld64=609.0
+        ;;
+      *-*-darwin2[5-6]*)
+        # Darwin 25 corresponds to macOS 26
+        macos_maj=`expr $darwin_maj + 1`
+        def_ld64=609.0
+        ;;
+      *-*-darwin2[7-9]*)
+        # Darwin 27 corresponds to macOS 27
+        macos_maj=$darwin_maj
         def_ld64=609.0
         ;;
       *-*-darwin)
@@ -971,16 +996,16 @@ case ${target} in
   esac
   case $target in
     *-*-*android*)
-      tm_defines="$tm_defines DEFAULT_LIBC=LIBC_BIONIC"
+      default_libc=bionic
       ;;
     *-*-*uclibc* | *-*-uclinuxfdpiceabi)
-      tm_defines="$tm_defines DEFAULT_LIBC=LIBC_UCLIBC"
+      default_libc=uclibc
       ;;
     *-*-*musl*)
-      tm_defines="$tm_defines DEFAULT_LIBC=LIBC_MUSL"
+      default_libc=musl
       ;;
     *)
-      tm_defines="$tm_defines DEFAULT_LIBC=LIBC_GLIBC"
+      default_libc=glibc
       ;;
   esac
   # Assume that glibc or uClibc or Bionic are being used and so __cxa_atexit
@@ -1091,7 +1116,8 @@ case ${target} in
   case ${enable_threads} in
     "" | yes | posix) thread_file='posix' ;;
   esac
-  tm_defines="$tm_defines DEFAULT_LIBC=LIBC_UCLIBC SINGLE_LIBC"
+  default_libc=uclibc
+  tm_defines="$tm_defines SINGLE_LIBC"
   ;;
 *-*-rdos*)
   use_gcc_stdint=wrap
@@ -1802,13 +1828,13 @@ csky-*-*)
 
 		case ${target} in
 		    csky-*-linux-gnu*)
-			tm_defines="$tm_defines DEFAULT_LIBC=LIBC_GLIBC"
+			default_libc=glibc
 			# Force .init_array support.  The configure script cannot always
 			# automatically detect that GAS supports it, yet we require it.
 			gcc_cv_initfini_array=yes
 			;;
 		    csky-*-linux-uclibc*)
-			tm_defines="$tm_defines DEFAULT_LIBC=LIBC_UCLIBC"
+			default_libc=uclibc
 			default_use_cxa_atexit=no
 			;;
 		    *)
@@ -2261,7 +2287,7 @@ x86_64-*-cygwin*)
 	;;
 i[34567]86-*-mingw* | x86_64-*-mingw*)
 	tm_file="${tm_file} i386/unix.h i386/bsd.h i386/gas.h i386/cygming.h"
-	xm_file=i386/xm-mingw32.h
+	xm_file=mingw/xm-mingw32.h
 	c_target_objs="${c_target_objs} winnt-c.o"
 	cxx_target_objs="${cxx_target_objs} winnt-c.o"
 	d_target_objs="${d_target_objs} winnt-d.o"
@@ -3166,7 +3192,7 @@ powerpc*-wrs-vxworks7r*)
 	tmake_file="${tmake_file} t-linux rs6000/t-linux64 rs6000/t-fprules rs6000/t-ppccomm"
 	tmake_file="${tmake_file} rs6000/t-vxworks"
 
-	tm_defines="$tm_defines DEFAULT_LIBC=LIBC_GLIBC"
+	default_libc=glibc
 	extra_objs="$extra_objs linux.o rs6000-linux.o"
 	;;
 powerpc-wrs-vxworks*)
@@ -3647,6 +3673,10 @@ am33_2.0-*-linux*)
 	exit 1
 	;;
 esac
+
+if test -n "$default_libc"; then
+  tm_defines="$tm_defines DEFAULT_LIBC=LIBC_`echo $default_libc | tr a-z A-Z`"
+fi
 
 case ${target} in
 i[34567]86-*-linux* | x86_64-*-linux*)
@@ -4876,6 +4906,7 @@ case "${target}" in
 			rv32e*) with_abi=ilp32e ;;
 			rv32*) with_abi=ilp32 ;;
 			rv64*d* | rv64g*) with_abi=lp64d ;;
+			rva20s64 | rva22s64) with_abi=lp64d ;;
 			rv64e*) with_abi=lp64e ;;
 			rv64*) with_abi=lp64 ;;
 			esac
@@ -4899,6 +4930,8 @@ case "${target}" in
 		| lp64d,rv64*d* | lp64d,rv64g* \
 		| lp64,rvi20u64* | lp64f,rvi20u64* \
 		| lp64d,rva20u64* | lp64d,rva22u64* \
+		| lp64,rva20s64 | lp64f,rva20s64 | lp64d,rva20s64 \
+		| lp64,rva22s64 | lp64f,rva22s64 | lp64d,rva22s64 \
 		| lp64d,rva23u64* | lp64d,rva23s64* \
 		| lp64d,rvb23u64* | lp64d,rvb23s64)
 			;;
@@ -4941,6 +4974,25 @@ case "${target}" in
 		*)
 			echo "Unknown TLS method used in --with-tls=$with_tls" 1>&2
 			exit 1
+			;;
+		esac
+
+		# Handle --with-errata.
+		case "${with_errata}" in
+		"" | none)
+			;;
+		*)
+			errata_def=${srcdir}/config/riscv/riscv-errata.def
+			for erratum in `echo "${with_errata}" | tr ',' ' '`; do
+				if test "x${erratum}" != xall \
+				   && ! grep "^RISCV_ERRATUM\(_ALIAS\)\{0,1\}(.*\"${erratum}\"" \
+					${errata_def} > /dev/null; then
+					echo "Unknown erratum ${erratum}" \
+					     "in --with-errata" 1>&2
+					exit 1
+				fi
+			done
+			tm_defines="${tm_defines} TARGET_DEFAULT_ERRATA=\\\"${with_errata}\\\""
 			;;
 		esac
 
@@ -5879,6 +5931,16 @@ case "${target}" in
 
 		elif test x$with_long_double_format = xibm; then
 		    tm_defines="${tm_defines} TARGET_IEEEQUAD_DEFAULT=0"
+		fi
+
+		# Test if we should enable 16-bit floating point on the
+		# PowerPC platforms where we can support __bf16 and
+		# _Float16.
+		if test x$with_powerpc_float16 = xyes; then
+		    tm_defines="${tm_defines} POWERPC_FLOAT16_DEFAULT=1"
+
+		elif test x$with_powerpc_16bit_floating_point = xyes; then
+		    tm_defines="${tm_defines} POWERPC_FLOAT16_DEFAULT=1"
 		fi
 		;;
 

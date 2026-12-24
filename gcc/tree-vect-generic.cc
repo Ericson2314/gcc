@@ -46,6 +46,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "optabs-libfuncs.h"
 #include "cfgloop.h"
 #include "tree-vectorizer.h"
+#include "cfganal.h"
 
 
 /* Build a ternary operation and gimplify it.  Emit code before GSI.
@@ -863,9 +864,6 @@ expand_vector_divmod (gimple_stmt_iterator *gsi, tree type, tree op0,
 	  HOST_WIDE_INT d = TREE_INT_CST_LOW (cst);
 	  unsigned HOST_WIDE_INT abs_d;
 
-	  if (d == -1)
-	    return NULL_TREE;
-
 	  /* Since d might be INT_MIN, we have to cast to
 	     unsigned HOST_WIDE_INT before negating to avoid
 	     undefined signed overflow.  */
@@ -1456,8 +1454,8 @@ optimize_vector_constructor (gimple_stmt_iterator *gsi)
 	  all_same = false;
 	for (j = 0; j < nelts + 1; j++)
 	  {
-	    g = SSA_NAME_DEF_STMT (this_base);
-	    if (is_gimple_assign (g)
+	    auto g = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (this_base));
+	    if (g
 		&& gimple_assign_rhs_code (g) == PLUS_EXPR
 		&& TREE_CODE (gimple_assign_rhs2 (g)) == INTEGER_CST
 		&& TREE_CODE (gimple_assign_rhs1 (g)) == SSA_NAME
@@ -1585,8 +1583,8 @@ vector_element (gimple_stmt_iterator *gsi, tree vect, tree idx, tree *ptmpvec)
          simplification by looking through intermediate vector results.  */
       if (TREE_CODE (vect) == SSA_NAME)
 	{
-	  gimple *def_stmt = SSA_NAME_DEF_STMT (vect);
-	  if (is_gimple_assign (def_stmt)
+	  auto *def_stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (vect));
+	  if (def_stmt
 	      && (gimple_assign_rhs_code (def_stmt) == VECTOR_CST
 		  || gimple_assign_rhs_code (def_stmt) == CONSTRUCTOR))
 	    vect = gimple_assign_rhs1 (def_stmt);
@@ -1678,9 +1676,8 @@ lower_vec_perm (gimple_stmt_iterator *gsi)
 
   if (TREE_CODE (mask) == SSA_NAME)
     {
-      gimple *def_stmt = SSA_NAME_DEF_STMT (mask);
-      if (is_gimple_assign (def_stmt)
-	  && gimple_assign_rhs_code (def_stmt) == VECTOR_CST)
+      auto *def_stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (mask));
+      if (def_stmt && gimple_assign_rhs_code (def_stmt) == VECTOR_CST)
 	mask = gimple_assign_rhs1 (def_stmt);
     }
 
@@ -2450,8 +2447,22 @@ expand_vector_operations (void)
   basic_block bb;
   bool cfg_changed = false;
 
-  FOR_EACH_BB_FN (bb, cfun)
+  /* Visit definitions before their uses.  Folding during vector
+     lowering can otherwise introduce unsupported vector operations
+     from definitions that have not yet been lowered.  */
+  auto_vec<int, 64> rpo;
+  rpo.safe_grow (n_basic_blocks_for_fn (cfun));
+  int n = pre_and_rev_post_order_compute_fn (cfun, nullptr,
+					     rpo.address (), false);
+  for (int i = 0; i < n; ++i)
     {
+      bb = BASIC_BLOCK_FOR_FN (cfun, rpo[i]);
+
+      /* Purging dead EH edges while lowering an earlier block
+	 may have removed this block.  */
+      if (!bb)
+	continue;
+
       for (gsi = gsi_start_bb (bb); !gsi_end_p (gsi); gsi_next (&gsi))
 	{
 	  expand_vector_operations_1 (&gsi);

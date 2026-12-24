@@ -579,6 +579,13 @@ public:
   /* Mark this insn as not deleted.  */
 
   void set_undeleted () { volatil = false; }
+
+  /* Source location, or UNKNOWN_LOCATION.  */
+  location_t location () const;
+  void set_location (location_t);
+
+  /* True when location () is a real source location.  */
+  bool has_location () const;
 };
 
 /* Subclasses of rtx_insn.  */
@@ -1528,24 +1535,27 @@ inline rtx& PATTERN (rtx insn)
   return XEXP (insn, 3);
 }
 
-inline location_t INSN_LOCATION (const rtx_insn *insn)
+inline location_t
+rtx_insn::location () const
 {
-  return XLOC (insn, 4);
+  return XLOC (this, 4);
 }
 
-inline location_t& INSN_LOCATION (rtx_insn *insn)
+inline void
+rtx_insn::set_location (location_t loc)
 {
-  return XLOC (insn, 4);
+  XLOC (this, 4) = loc;
 }
 
-inline bool INSN_HAS_LOCATION (const rtx_insn *insn)
+inline bool
+rtx_insn::has_location () const
 {
-  return LOCATION_LOCUS (INSN_LOCATION (insn)) != UNKNOWN_LOCATION;
+  return LOCATION_LOCUS (location ()) != UNKNOWN_LOCATION;
 }
 
 /* LOCATION of an RTX if relevant.  */
 #define RTL_LOCATION(X) (INSN_P (X) ? \
-			 INSN_LOCATION (as_a <rtx_insn *> (X)) \
+			 (as_a <rtx_insn *> (X))->location () \
 			 : UNKNOWN_LOCATION)
 
 /* Code number of instruction, from when it was recognized.
@@ -3494,6 +3504,8 @@ extern rtx_insn *emit_clobber (rtx);
 extern rtx_insn *gen_use (rtx);
 extern rtx_insn *emit_use (rtx);
 extern rtx_insn *make_insn_raw (rtx);
+extern rtx_insn *make_jump_insn_raw (rtx);
+extern rtx_insn *make_call_insn_raw (rtx);
 extern void add_function_usage_to (rtx_insn *, rtx);
 extern rtx_call_insn *last_call_insn (void);
 extern rtx_insn *previous_insn (rtx_insn *);
@@ -4318,9 +4330,8 @@ extern bool lra_in_progress;
 #define can_create_pseudo_p() (!reload_in_progress && !reload_completed)
 
 #ifdef STACK_REGS
-/* Nonzero after end of regstack pass.
-   Set to 1 or 0 by reg-stack.cc.  */
-extern int regstack_completed;
+/* True after end of regstack pass.  */
+extern bool regstack_completed;
 #endif
 
 /* If this is nonzero, we do not bother generating VOLATILE
@@ -4732,6 +4743,28 @@ extern struct rtl_hooks rtl_hooks;
 
 /* ... but then it has to restore these.  */
 extern const struct rtl_hooks general_rtl_hooks;
+
+/* Install HOOKS as rtl_hooks for the lifetime of the object, and restore
+   the previous rtl_hooks when it is destroyed.  */
+class temporary_rtl_hooks
+{
+public:
+  explicit temporary_rtl_hooks (const struct rtl_hooks &hooks)
+    : m_saved (rtl_hooks)
+  {
+    rtl_hooks = hooks;
+  }
+  ~temporary_rtl_hooks ()
+  {
+    rtl_hooks = m_saved;
+  }
+
+  temporary_rtl_hooks (const temporary_rtl_hooks &) = delete;
+  temporary_rtl_hooks &operator= (const temporary_rtl_hooks &) = delete;
+
+private:
+  struct rtl_hooks m_saved;
+};
 
 /* Keep this for the nonce.  */
 #define gen_lowpart rtl_hooks.gen_lowpart

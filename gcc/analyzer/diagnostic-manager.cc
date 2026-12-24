@@ -323,21 +323,8 @@ private:
   const shortest_paths<eg_traits, exploded_path> &m_sep;
 };
 
-/* When we're building the exploded graph we want to simplify
-   overly-complicated symbolic values down to "UNKNOWN" to try to avoid
-   state explosions and unbounded chains of exploration.
-
-   However, when we're building the feasibility graph for a diagnostic
-   (actually a tree), we don't want UNKNOWN values, as conditions on them
-   are also unknown: we don't want to have a contradiction such as a path
-   where (VAL != 0) and then (VAL == 0) along the same path.
-
-   Hence this is an RAII class for temporarily disabling complexity-checking
-   in the region_model_manager, for use within
-   epath_finder::explore_feasible_paths.
-
-   We also disable the creation of unknown_svalue instances during feasibility
-   checking, instead creating unique svalues, to avoid paradoxes in paths.  */
+/* This is an RAII class for use within epath_finder::explore_feasible_paths.
+   to set/clear the checking_feasibility_p () flag in region_model_manager.  */
 
 class auto_checking_feasibility
 {
@@ -799,7 +786,8 @@ saved_diagnostic::dump_as_dot_node (pretty_printer *pp) const
 {
   dump_dot_id (pp);
   pp_printf (pp,
-	     " [shape=none,margin=0,style=filled,fillcolor=\"red\",label=\"");
+	     (" [shape=none,margin=0,style=filled,fillcolor=\"red\","
+	      "fontname=\"Monospace\",label=\""));
   pp_write_text_to_stream (pp);
 
   /* Node label.  */
@@ -1376,6 +1364,13 @@ public:
     if (sd->m_ploc.m_fixer_for_epath)
       sd->m_ploc.m_fixer_for_epath->fixup_for_epath (*epath, sd->m_ploc);
 
+    /* If we still don't have a location for the diagnostic, walk backwards
+       along the exploded_path until we find the first suitable enode with
+       a usable location, and use that.  */
+    if (!useful_location_p (sd->m_ploc.m_event_loc_info.m_loc))
+      if (auto *enode = epath->get_final_enode_with_useful_location ())
+	sd->m_ploc.m_event_loc_info = event_loc_info (enode);
+
     dedupe_key *key = new dedupe_key (*sd);
     if (saved_diagnostic **slot = m_map.get (key))
       {
@@ -1915,11 +1910,11 @@ diagnostic_manager::annotate_exploded_path (const path_builder &pb,
      rewind state.  */
   std::vector<region_model> src_models;
   std::vector<region_model> dst_models;
-  for (int idx = 0; idx < epath.m_elements.size (); ++idx)
+  for (unsigned int idx = 0; idx < epath.m_elements.size (); ++idx)
     {
       auto eedge = epath.m_elements[idx].m_eedge;
       if (logger)
-	logger->log ("edge[%i]: considering EN %i -> EN %i",
+	logger->log ("edge[%u]: considering EN %i -> EN %i",
 		     idx,
 		     eedge->m_src->m_index,
 		     eedge->m_dest->m_index);
@@ -2028,8 +2023,8 @@ diagnostic_manager::build_emission_path (const path_builder &pb,
 	case memory_space::globals:
 	case memory_space::read_only_data:
 	  {
-	    const region *base_reg = reg->get_base_region ();
-	    if (tree decl = base_reg->maybe_get_decl ())
+	    const cluster_region *cluster_reg = reg->get_cluster_region ();
+	    if (tree decl = cluster_reg->maybe_get_decl ())
 	      if (DECL_P (decl)
 		  && useful_location_p (DECL_SOURCE_LOCATION (decl)))
 		{
@@ -2091,13 +2086,13 @@ diagnostic_manager::add_event_on_final_node (const path_builder &pb,
 	bool emitted = false;
 	FOR_EACH_VEC_ELT (interest->m_region_creation, i, reg)
 	  {
-	    const region *base_reg = reg->get_base_region ();
+	    const cluster_region *cluster_reg = reg->get_cluster_region ();
 	    const svalue *old_extents
-	= src_model->get_dynamic_extents (base_reg);
+	      = src_model->get_dynamic_extents (cluster_reg);
 	    const svalue *new_extents
-	= dst_model->get_dynamic_extents (base_reg);
+	      = dst_model->get_dynamic_extents (cluster_reg);
 	    if (old_extents == nullptr && new_extents != nullptr)
-	      switch (base_reg->get_kind ())
+	      switch (cluster_reg->get_kind ())
 		{
 		default:
 		  break;
@@ -2355,8 +2350,9 @@ diagnostic_manager::add_events_for_eedge (const path_builder &pb,
 	    if (const frame_region *frame = reg->maybe_get_frame_region ())
 	      if (frame->get_fndecl () == dst_point.get_fndecl ())
 		{
-		  const region *base_reg = reg->get_base_region ();
-		  if (tree decl = base_reg->maybe_get_decl ())
+		  const cluster_region *cluster_reg
+		    = reg->get_cluster_region ();
+		  if (tree decl = cluster_reg->maybe_get_decl ())
 		    if (DECL_P (decl)
 			&& useful_location_p (DECL_SOURCE_LOCATION (decl)))
 		      {
@@ -2385,13 +2381,13 @@ diagnostic_manager::add_events_for_eedge (const path_builder &pb,
 	  const region *reg;
 	  FOR_EACH_VEC_ELT (interest->m_region_creation, i, reg)
 	    {
-	      const region *base_reg = reg->get_base_region ();
+	      const cluster_region *cluster_reg = reg->get_cluster_region ();
 	      const svalue *old_extents
-		= src_model->get_dynamic_extents (base_reg);
+		= src_model->get_dynamic_extents (cluster_reg);
 	      const svalue *new_extents
-		= dst_model->get_dynamic_extents (base_reg);
+		= dst_model->get_dynamic_extents (cluster_reg);
 	      if (old_extents == nullptr && new_extents != nullptr)
-		switch (base_reg->get_kind ())
+		switch (cluster_reg->get_kind ())
 		  {
 		  default:
 		    break;

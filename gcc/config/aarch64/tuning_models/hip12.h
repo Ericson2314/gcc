@@ -65,8 +65,10 @@ static const advsimd_vec_cost hip12_advsimd_vector_cost =
   9, /* reduc_f16_cost  */
   6, /* reduc_f32_cost  */
   3, /* reduc_f64_cost  */
+  0, /* reduc_dotprod_cost  */
   2, /* store_elt_extra_cost  */
   2, /* vec_to_scalar_cost  */
+  2, /* vec_deconstruct_lane_cost  */
   4, /* scalar_to_vec_cost  */
   6, /* align_load_cost  */
   6, /* unalign_load_cost  */
@@ -101,8 +103,10 @@ static const sve_vec_cost hip12_sve_vector_cost =
     22, /* reduc_f32_cost  */
     /* Likewise for 3 scalar FADDs (~2 cycles) vs. 9: 6 + 7.  */
     13, /* reduc_f64_cost  */
+    0, /* reduc_dotprod_cost  */
     2, /* store_elt_extra_cost  */
     2, /* vec_to_scalar_cost  */
+    2, /* vec_deconstruct_lane_cost  */
     4, /* scalar_to_vec_cost  */
     6, /* align_load_cost  */
     6, /* unalign_load_cost  */
@@ -117,7 +121,8 @@ static const sve_vec_cost hip12_sve_vector_cost =
   16, /* gather_load_x64_cost  */
   96, /* gather_load_x32_init_cost  */
   32, /* gather_load_x64_init_cost  */
-  3 /* scatter_store_elt_cost  */
+  3, /* scatter_store_elt_cost  */
+  5 /* read_ffr_cost */
 };
 
 static const aarch64_scalar_vec_issue_info hip12_scalar_issue_info =
@@ -159,7 +164,9 @@ static const aarch64_sve_vec_issue_info hip12_sve_issue_info =
   },
   2, /* pred_ops_per_cycle  */
   2, /* while_pred_ops  */
+  1, /* int_cmp_ops  */
   2, /* int_cmp_pred_ops  */
+  1, /* fp_cmp_ops  */
   1, /* fp_cmp_pred_ops  */
   1, /* gather_scatter_pair_general_ops  */
   1 /* gather_scatter_pair_pred_ops  */
@@ -205,9 +212,9 @@ static const struct tune_params hip12_tunings =
   (AARCH64_FUSE_BASE
    | AARCH64_FUSE_CMP_CSEL
    | AARCH64_FUSE_CMP_CSET), /* fusible_ops  */
-  "16", /* function_align.  */
+  "32", /* function_align.  */
   "4",  /* jump_align.  */
-  "8",  /* loop_align.  */
+  "32:16",  /* loop_align.  */
   2,    /* int_reassoc_width.  */
   4,    /* fp_reassoc_width.  */
   2,    /* fma_reassoc_width.  */

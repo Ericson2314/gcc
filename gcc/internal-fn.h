@@ -250,6 +250,7 @@ extern bool can_interpret_as_conditional_op_p (gimple *, tree *,
 					       tree *, tree *, tree *);
 
 extern bool internal_load_fn_p (internal_fn);
+extern bool internal_hssr_load_fn_p (internal_fn);
 extern bool internal_store_fn_p (internal_fn);
 extern bool internal_gather_scatter_fn_p (internal_fn);
 extern int internal_fn_mask_index (internal_fn);
@@ -306,8 +307,16 @@ extern void expand_BSWAP (internal_fn, gcall *);
 extern void expand_BITREVERSE (internal_fn, gcall *);
 extern void expand_CLMUL (internal_fn, gcall *);
 extern void expand_CLMUL_WIDEN (internal_fn, gcall *);
+extern void expand_BITCOMPRESS (internal_fn, gcall *);
+extern void expand_BITEXPAND (internal_fn, gcall *);
+extern void expand_COND_VEC_CMP (internal_fn, gcall *);
+extern void expand_COND_LEN_VEC_CMP (internal_fn, gcall *);
+
+extern bool expand_cond_vec_cmp_p (tree_code, tree, tree, tree);
+extern bool expand_cond_len_vec_cmp_p (tree_code, tree, tree, tree, tree, tree);
 
 extern bool vectorized_internal_fn_supported_p (internal_fn, tree);
+extern bool ter_replaceable_internal_fn_p (gimple *);
 
 enum {
   ATOMIC_OP_FETCH_CMP_0_EQ = 0,

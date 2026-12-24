@@ -82,8 +82,8 @@ call_summary::get_user_facing_desc (pretty_printer *pp) const
 	      {
 		const pointer_svalue *ptr_sval
 		  = as_a <const pointer_svalue *> (result_sval);
-		const region *base_reg = &ptr_sval->get_base_region ();
-		switch (base_reg->get_kind ())
+		const region *cluster_reg = &ptr_sval->get_cluster_region ();
+		switch (cluster_reg->get_kind ())
 		  {
 		  default:
 		    break;
@@ -238,9 +238,14 @@ call_summary_replay::convert_svalue_from_summary_1 (const svalue *summary_sval)
 	  = as_a <const pointer_svalue *> (summary_sval);
 	auto &summary_sym_ptr = region_summary_sval->get_symbolic_pointer ();
 
-	const region *caller_base_reg
-	  = convert_region_from_summary (&summary_sym_ptr.get_base_region ());
-	if (!caller_base_reg)
+	const region *cluster_reg_in_caller
+	  = convert_region_from_summary
+	      (&summary_sym_ptr.get_cluster_region ());
+	if (!cluster_reg_in_caller)
+	  return nullptr;
+	const cluster_region *caller_cluster_reg
+	  = cluster_reg_in_caller->get_cluster_region ();
+	if (caller_cluster_reg != cluster_reg_in_caller)
 	  return nullptr;
 	auto *caller_byte_offset
 	  = convert_scalar_from_summary (summary_sym_ptr.get_byte_offset ());
@@ -248,7 +253,7 @@ call_summary_replay::convert_svalue_from_summary_1 (const svalue *summary_sval)
 	  return nullptr;
 	region_model_manager *mgr = get_manager ();
 	return mgr->get_ptr_svalue (summary_sval->get_type (),
-				    symbolic::pointer (*caller_base_reg,
+				    symbolic::pointer (*caller_cluster_reg,
 						       *caller_byte_offset));
       }
       break;
@@ -461,11 +466,7 @@ call_summary_replay::convert_region_from_summary_1 (const region *summary_reg)
       gcc_unreachable ();
       /* Top-level regions.  */
     case RK_FRAME:
-    case RK_GLOBALS:
-    case RK_CODE:
-    case RK_STACK:
-    case RK_HEAP:
-    case RK_THREAD_LOCAL:
+    case RK_MEMORY_SPACE:
     case RK_ROOT:
       /* These should never be pointed to by a pointer_svalue.  */
       gcc_unreachable ();
@@ -693,7 +694,7 @@ convert_bit_contents_from_summary (const symbolic::bit_contents &summary_bc)
 
 	auto &summary_baseline_key = summary_baseline.get_baseline_key ();
 	auto *caller_reg
-	  = convert_region_from_summary (summary_baseline_key.m_base_reg);
+	  = convert_region_from_summary (summary_baseline_key.m_cluster_reg);
 	if (!caller_reg)
 	  return nullptr;
 
@@ -706,7 +707,8 @@ convert_bit_contents_from_summary (const symbolic::bit_contents &summary_bc)
 	   rather than at its baseline.  */
 	region_model *caller_model = get_caller_model ();
 	auto *caller_cluster
-	  = caller_model->get_store ()->get_cluster (&caller_mem_offset.get_base_region ());
+	  = caller_model->get_store ()->get_cluster
+	      (caller_mem_offset.get_cluster_region ());
 	if (!caller_cluster)
 	  return nullptr;
 	auto &caller_bc = caller_cluster->get_bit_contents ();
@@ -837,6 +839,8 @@ convert_bit_vector_from_summary (const symbolic::bit_vector &summary_bv)
 	  return nullptr;
 	auto *caller_size
 	  = convert_scalar_from_summary (summary_bit_range.get_size ());
+	if (!caller_size)
+	  return nullptr;
 	return &bv_mgr.get_cropped_bits
 	  (*caller_uncropped_bv,
 	   symbolic_bit_range (*caller_start_offset,
@@ -893,7 +897,7 @@ convert_bit_vector_from_summary (const symbolic::bit_vector &summary_bv)
 
 template <typename ConcreteValueType>
 const symbolic::scalar<ConcreteValueType> *
-call_summary_replay::impl_bits_from_bytes (const symbolic::scalar<ConcreteValueType> &summary_scalar)
+call_summary_replay::impl_bits_from_bytes (const symbolic::scalar<ConcreteValueType> &)
 {
   gcc_unreachable ();
 }
@@ -935,7 +939,8 @@ convert_scalar_from_summary (const symbolic::scalar<ConcreteValueType> &summary_
 	  {
 	    auto &summary_addend = summary_sum.get_symbolic_addend (i);
 	    auto *caller_addend = convert_scalar_from_summary (summary_addend);
-	    gcc_assert (caller_addend);
+	    if (!caller_addend)
+	      return nullptr;
 	    caller_addends.push_back (caller_addend);
 	  }
 	if (auto *summary_conc_addend = summary_sum.get_any_concrete_addend ())

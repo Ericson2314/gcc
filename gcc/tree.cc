@@ -11111,8 +11111,12 @@ record_uniform_integer_difference (const_tree elt1, const_tree elt2,
   return *diff == elt_diff;
 }
 
-/* Return the uniform difference between two INTEGER_CSTs or corresponding
-   elements of two VECTOR_CSTs or NULL_TREE if no such difference exists.  */
+/* Return the uniform difference T1 - T2 as an INTEGER_CST of type long long.
+   T1 and T2 are two INTEGER_CSTs or two VECTOR_CSTs of the same type.
+   Return NULL_TREE if no such difference exists.
+   The encoded elements of a stepped VECTOR_CST do not reveal where the
+   series wraps around, so stepped vectors are compared element by element
+   and only if the number of elements is constant.  */
 
 tree
 uniform_vector_difference_p (const_tree t1, const_tree t2)
@@ -11139,7 +11143,8 @@ uniform_vector_difference_p (const_tree t1, const_tree t2)
 
   if (VECTOR_CST_LOG2_NPATTERNS (t1) == VECTOR_CST_LOG2_NPATTERNS (t2)
       && (VECTOR_CST_NELTS_PER_PATTERN (t1)
-	  == VECTOR_CST_NELTS_PER_PATTERN (t2)))
+	  == VECTOR_CST_NELTS_PER_PATTERN (t2))
+      && !VECTOR_CST_STEPPED_P (t1))
     {
       unsigned int encoded_nelts = vector_cst_encoded_nelts (t1);
       gcc_assert (encoded_nelts == vector_cst_encoded_nelts (t2));
@@ -11149,6 +11154,8 @@ uniform_vector_difference_p (const_tree t1, const_tree t2)
 						VECTOR_CST_ENCODED_ELT (t2, i),
 						&diff, &diff_p))
 	  return NULL_TREE;
+      /* A uniform difference between the encodings implies equal steps.  */
+      gcc_checking_assert (!VECTOR_CST_STEPPED_P (t2));
     }
   else
     {
@@ -11715,7 +11722,7 @@ signed_or_unsigned_type_for (int unsignedp, tree type)
   else
     return NULL_TREE;
 
-  if (TREE_CODE (type) == BITINT_TYPE)
+  if (BITINT_TYPE_P (type))
     return build_bitint_type (bits, unsignedp);
   return build_nonstandard_integer_type (bits, unsignedp);
 }
@@ -15147,9 +15154,8 @@ get_range_pos_neg (tree arg, gimple *stmt)
   while (!get_range_query (cfun)->range_of_expr (r, arg, stmt)
 	 || r.undefined_p () || r.varying_p ())
     {
-      gimple *g = SSA_NAME_DEF_STMT (arg);
-      if (is_gimple_assign (g)
-	  && CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (g)))
+      auto *g = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (arg));
+      if (g && CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (g)))
 	{
 	  tree t = gimple_assign_rhs1 (g);
 	  if (INTEGRAL_TYPE_P (TREE_TYPE (t))
@@ -15823,9 +15829,7 @@ get_attr_nonstring_decl (tree expr, tree *ref)
   tree var = NULL_TREE;
   if (TREE_CODE (decl) == SSA_NAME)
     {
-      gimple *def = SSA_NAME_DEF_STMT (decl);
-
-      if (is_gimple_assign (def))
+      if (auto *def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (decl)))
 	{
 	  tree_code code = gimple_assign_rhs_code (def);
 	  if (code == ADDR_EXPR

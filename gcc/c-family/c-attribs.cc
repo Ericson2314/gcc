@@ -169,6 +169,8 @@ static tree handle_signed_bool_precision_attribute (tree *, tree, tree, int,
 static tree handle_hardbool_attribute (tree *, tree, tree, int, bool *);
 static tree handle_fd_arg_attribute (tree *, tree, tree, int, bool *);
 static tree handle_flag_enum_attribute (tree *, tree, tree, int, bool *);
+static tree handle_no_implicit_truncation_attribute (tree *, tree, tree, int,
+						     bool *);
 static tree handle_null_terminated_string_arg_attribute (tree *, tree, tree, int, bool *);
 
 static tree handle_btf_decl_tag_attribute (tree *, tree, tree, int, bool *);
@@ -579,7 +581,9 @@ const struct attribute_spec c_common_gnu_attributes[] =
   { "btf_type_tag",	      1, 1, false, true, false, false,
 			      handle_btf_type_tag_attribute, NULL},
   { "btf_decl_tag",	      1, 1, true, false, false, false,
-			      handle_btf_decl_tag_attribute, NULL}
+			      handle_btf_decl_tag_attribute, NULL},
+  { "no_implicit_truncation", 0, 0, false, true, false, false,
+			      handle_no_implicit_truncation_attribute, NULL }
 };
 
 const struct scoped_attribute_specs c_common_gnu_attribute_table =
@@ -993,11 +997,18 @@ handle_hardbool_attribute (tree *node, tree name, tree args,
       *no_add_attrs = TRUE;
       return NULL_TREE;
     }
-
-  tree values = build_tree_list (get_identifier ("false"),
-				 false_value);
-  TREE_CHAIN (values) = build_tree_list (get_identifier ("true"),
-					 true_value);
+  tree false_id = get_identifier ("false");
+  tree false_decl = build_decl (UNKNOWN_LOCATION, CONST_DECL, false_id,
+				TREE_TYPE (false_value));
+  DECL_INITIAL (false_decl) = false_value;
+  DECL_CONTEXT (false_decl) = *node;
+  tree values = build_tree_list (false_id, false_decl);
+  tree true_id = get_identifier ("true");
+  tree true_decl = build_decl (UNKNOWN_LOCATION, CONST_DECL, true_id,
+			       TREE_TYPE (true_value));
+  DECL_INITIAL (true_decl) = true_value;
+  DECL_CONTEXT (true_decl) = *node;
+  TREE_CHAIN (values) = build_tree_list (true_id, true_decl);
 
   /* Do *not* set TYPE_MIN_VALUE, TYPE_MAX_VALUE, nor TYPE_PRECISION according
      to the false and true values.  That might cause the constants to be the
@@ -4636,6 +4647,36 @@ handle_null_terminated_string_arg_attribute (tree *node, tree name, tree args,
   return NULL_TREE;
 }
 
+/* Handle the "no_implicit_truncation" attribute.  */
+
+static tree
+handle_no_implicit_truncation_attribute (tree *node, tree name,
+					 tree ARG_UNUSED (args),
+					 int ARG_UNUSED (flags),
+					 bool *no_add_attrs)
+{
+  if (!INTEGRAL_TYPE_P (*node))
+    {
+      warning (OPT_Wattributes, "%qE attribute ignored on non-integer type",
+	       name);
+      *no_add_attrs = true;
+    }
+  else if (TREE_CODE (*node) == ENUMERAL_TYPE)
+    {
+      warning (OPT_Wattributes, "%qE attribute ignored on enumerated type",
+	       name);
+      *no_add_attrs = true;
+    }
+  else if (c_promoting_integer_type_p (*node))
+    {
+      warning (OPT_Wattributes, "%qE attribute ignored on type that promotes",
+	       name);
+      *no_add_attrs = true;
+    }
+
+  return NULL_TREE;
+}
+
 /* Common argument checking for btf_type_tag and btf_decl_tag.
    Return true if the ARGS are valid, otherwise emit an error and
    return false.  */
@@ -5835,9 +5876,6 @@ handle_target_clones_attribute (tree *node, tree name, tree ARG_UNUSED (args),
 		     "single %<target_clones%> attribute is ignored");
 	  *no_add_attrs = true;
 	}
-      else
-      /* Do not inline functions with multiple clone targets.  */
-	DECL_UNINLINABLE (*node) = 1;
     }
   else
     {

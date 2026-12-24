@@ -107,8 +107,15 @@ namespace __format
 
   // Type-erased character sinks.
   template<typename _CharT> class _Sink;
+  template<typename _Seq> class _Seq_sink;
+
   template<typename _CharT> class _Fixedbuf_sink;
-  template<typename _Out, typename _CharT> class _Padding_sink;
+  template<typename _CharT, typename _Alloc = allocator<_CharT>>
+    using _Str_sink
+      = _Seq_sink<basic_string<_CharT, char_traits<_CharT>, _Alloc>>;
+
+  template<typename _Out, typename _CharT, typename _Buffer_sink = _Str_sink<_CharT>>
+    class _Padding_sink;
   template<typename _Out, typename _CharT> class _Escaping_sink;
 
   // Output iterator that writes to a type-erase character sink.
@@ -272,6 +279,15 @@ namespace __format
   inline _GLIBCXX_CONSTEXPR_FORMAT void
   __failed_to_parse_format_spec()
   { __throw_format_error("format error: failed to parse format-spec"); }
+
+  [[__gnu__::__always_inline__]]
+  constexpr void
+  __warn_extension(const char* __msg)
+  {
+#if __has_builtin(__builtin_constexpr_diag)
+    __builtin_constexpr_diag (1, "format_extensions", __msg);
+#endif
+  }
 
   template<typename _CharT> class _Scanner;
 
@@ -1456,13 +1472,15 @@ namespace __format
 	    __spec._M_type = _Pres_s;
 	    ++__first;
 	  }
-#if __glibcxx_format_ranges // C++ >= 23 && HOSTED
 	else if (*__first == '?')
 	  {
+#ifndef __glibcxx_format_ranges // C++ >= 23 && HOSTED
+	    __format::__warn_extension(
+	      "escaped output ('?') support in std::format is a C++23 feature");
+#endif
 	    __spec._M_debug = true;
 	    ++__first;
 	  }
-#endif
 
 	if (__finished())
 	  return __first;
@@ -1694,14 +1712,16 @@ namespace __format
 		++__first;
 	      }
 	    break;
-#if __glibcxx_format_ranges // C++ >= 23 && HOSTED
 	  case '?':
 	    if (__type == _AsChar)
 	      {
+#ifndef __glibcxx_format_ranges // C++ >= 23 && HOSTED
+		__format::__warn_extension(
+		  "escaped output ('?') support in std::format is a C++23 feature");
+#endif
 		__spec._M_debug = true;
 		++__first;
 	      }
-#endif
 	    break;
 	  }
 
@@ -2588,13 +2608,11 @@ namespace __format
 	if (__finished())
 	  return __first;
 
-// _GLIBCXX_RESOLVE_LIB_DEFECTS
-// P2510R3 Formatting pointers
-#if __glibcxx_format >= 202304L
+	// _GLIBCXX_RESOLVE_LIB_DEFECTS
+	// P2510R3 Formatting pointers
 	__first = __spec._M_parse_zero_fill(__first, __last);
 	if (__finished())
 	  return __first;
-#endif
 
 	__first = __spec._M_parse_width(__first, __last, __pc);
 	if (__finished())
@@ -2606,14 +2624,12 @@ namespace __format
 	    __spec._M_alt = true;
 	    ++__first;
 	  }
-#if __glibcxx_format >= 202304L
 	else if (*__first == 'P')
 	  {
 	    __spec._M_type = _Pres_X;
 	    __spec._M_alt = true;
 	    ++__first;
 	  }
-#endif
 
 	if (__finished())
 	  return __first;
@@ -3593,7 +3609,7 @@ namespace __format
 	      _M_write_failed = true;
 	  }
 	__catch(const __cxxabiv1::__forced_unwind&)
-	  { throw; }
+	  { __throw_exception_again; }
 	__catch(...)
 	  { _M_write_failed = true; }
       }
@@ -3801,12 +3817,11 @@ namespace __format
       }
     };
 
-  template<typename _CharT, typename _Alloc = allocator<_CharT>>
-    using _Str_sink
-      = _Seq_sink<basic_string<_CharT, char_traits<_CharT>, _Alloc>>;
 
-  // template<typename _CharT, typename _Alloc = allocator<_CharT>>
-  // using _Vec_sink = _Seq_sink<vector<_CharTthis-> sink that writes to an output iterator.
+  //template<typename _CharT, typename _Alloc = allocator<_CharT>>
+  //  using _Vec_sink = _Seq_sink<vector<_CharT, _Alloc>>;
+
+  // A sink that writes to an output iterator
   // Writes to a fixed-size buffer and then flushes to the output iterator
   // when the buffer fills up.
   template<typename _CharT, typename _OutIter>
@@ -4093,7 +4108,7 @@ namespace __format
 	&& same_as<iter_value_t<_OutIter>, _CharT>;
 
   // A sink for handling the padded outputs (_M_padwidth) or truncated
-  // (_M_maxwidth). The handling is done by writting to buffer (_Str_strink)
+  // (_M_maxwidth). The handling is done by writing to buffer (_Buffer_sink)
   // until sufficient number of characters is written. After that if sequence
   // is longer than _M_padwidth it's written to _M_out, and further writes are
   // either:
@@ -4101,8 +4116,11 @@ namespace __format
   //	* ignored otherwise
   // If field width of written sequence is no greater than _M_padwidth, the
   // sequence is written during _M_finish call.
-  template<typename _Out, typename _CharT>
-    class _Padding_sink : public _Str_sink<_CharT>
+  //
+  // The _Buffer_sink is used as template parameter, to provide both SSO
+  // and COW string versions.
+  template<typename _Out, typename _CharT, typename _Buffer_sink>
+    class _Padding_sink : public _Buffer_sink
     {
       size_t _M_padwidth;
       size_t _M_maxwidth;
@@ -4164,7 +4182,7 @@ namespace __format
 	// We reached _M_maxwidth that is smaller than _M_padwidth.
 	// Store the prefix sequence in _M_seq, and free _M_buf.
 	else
-	  _Str_sink<_CharT>::_M_overflow();
+	  _Buffer_sink::_M_overflow();
 
 	// Use internal buffer for writes to _M_out.
 	this->_M_reset(this->_M_buf);
@@ -4193,7 +4211,7 @@ namespace __format
 	// Update written count, and if input still should be buffered,
 	// flush the to _M_seq.
 	else if (_M_update(this->_M_used().size()))
-	  _Str_sink<_CharT>::_M_overflow();
+	  _Buffer_sink::_M_overflow();
       }
 
       _GLIBCXX_CONSTEXPR_FORMAT bool
@@ -5609,7 +5627,7 @@ namespace __format
 // instantiates formatters for types stored in basic_format_arg, we can
 // support only single encoding, in this case unicode. This should cover
 // most common use cases.
-#if __cplusplus <= 202002L && _GLIBCXX_EXTERN_TEMPLATE
+#if _GLIBCXX_EXTERN_TEMPLATE
     extern template _Sink_iter<char>
       __do_vformat_to<char, 1>(_Sink_iter<char>, string_view,
 			       format_context&);

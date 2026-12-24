@@ -456,9 +456,9 @@ public:
 				 mode_suffix_index);
 
   void register_function_group (const function_group_info &);
+  void append_name (const char *);
 
 private:
-  void append_name (const char *);
   char *finish_name ();
 
   char *get_name (const function_instance &, bool);
@@ -672,14 +672,22 @@ public:
 
   gimple *fold ();
 
+  tree lhs () const;
+
   /* Where to insert extra statements that feed the final replacement.  */
   gimple_stmt_iterator *gsi;
 
   /* The call we're folding.  */
   gcall *call;
 
-  /* The result of the call, or null if none.  */
-  tree lhs;
+private:
+  /* The result of the call, or null if none.  Call lhs() instead of referring
+     to this directly.  Filled in lazily hence mutable.  */
+  mutable tree m_lhs;
+
+public:
+  /* The type that the function returns.  */
+  tree ret_type;
 
   /* The sequence of statements that should be emitted before the original
      call.  */
@@ -700,6 +708,7 @@ public:
 					    machine_mode, machine_mode);
 
   machine_mode result_mode () const;
+  machine_mode arg_mode (unsigned int) const;
 
   bool overlaps_input_p (rtx);
 
@@ -837,6 +846,22 @@ public:
   /* Check whether the given call is semantically valid.  Return true
      if it is, otherwise report an error and return false.  */
   virtual bool check (function_checker &) const { return true; }
+
+  /* Append the type and group suffixes for INSTANCE.  OVERLOADED_P selects the
+     overloaded spelling.  Shapes can override this when the suffix layout
+     differs from the standard type-type-group ordering.  */
+  virtual void
+  append_type_and_group_suffixes (function_builder &b,
+				  const function_instance &instance,
+				  bool overloaded_p) const
+  {
+    for (unsigned int i = 0; i < 3; ++i)
+      if (!overloaded_p || explicit_type_suffix_p (i))
+	b.append_name (instance.type_suffix (i).string);
+
+    if (!overloaded_p || explicit_group_suffix_p ())
+      b.append_name (instance.group_suffix ().string);
+  }
 };
 
 /* RAII class for temporarily disabling the effect of any -fpack-struct option.
@@ -861,6 +886,7 @@ extern tree acle_vector_types[MAX_TUPLE_SIZE][NUM_VECTOR_TYPES + 1];
 extern tree acle_svpattern;
 extern tree acle_svprfop;
 
+tree build_var (tree);
 bool vector_cst_all_same (tree, unsigned int);
 bool is_ptrue (tree, unsigned int);
 bool is_pfalse (tree);
@@ -1182,6 +1208,13 @@ function_expander::result_mode () const
   return TYPE_MODE (TREE_TYPE (TREE_TYPE (fndecl)));
 }
 
+/* Return the mode of argument ARGNO of the call.  */
+inline machine_mode
+function_expander::arg_mode (unsigned int argno) const
+{
+  return TYPE_MODE (TREE_TYPE (CALL_EXPR_ARG (call_expr, argno)));
+}
+
 /* Define a TYPES_<combination> macro for each combination of type
    suffixes that an ACLE function can have, where <combination> is the
    name used in DEF_SVE_FUNCTION entries.
@@ -1223,6 +1256,12 @@ function_expander::result_mode () const
    _s8 _s16 _s32 _s64.  */
 #define TYPES_all_float_and_signed(S, D, T) \
   TYPES_all_float (S, D, T), TYPES_all_signed (S, D, T)
+
+
+/*	    _f32 _f64
+   _s8 _s16 _s32 _s64.  */
+#define TYPES_all_float_and_signed_no_fp16(S, D, T) \
+  TYPES_sd_float (S, D, T), TYPES_all_signed (S, D, T)
 
 /* _u8 _u16 _u32 _u64.  */
 #define TYPES_all_unsigned(S, D, T) \
@@ -1332,6 +1371,10 @@ function_expander::result_mode () const
 #define TYPES_h_signed(S, D, T) \
   S (s16)
 
+/* _u16.  */
+#define TYPES_h_unsigned(S, D, T) \
+  S (u16)
+
 /* _s16
    _u16.  */
 #define TYPES_h_integer(S, D, T) \
@@ -1369,6 +1412,10 @@ function_expander::result_mode () const
 #define TYPES_hsd_signed(S, D, T) \
   S (s16), S (s32), S (s64)
 
+/* _f64 _s64.  */
+#define TYPES_d_float_and_signed(S, D, T) \
+  S (f64), S (s64)
+
 /* _s16 _s32 _s64
    _u16 _u32 _u64.  */
 #define TYPES_hsd_integer(S, D, T) \
@@ -1378,6 +1425,9 @@ function_expander::result_mode () const
   TYPES_h_data (S, D, T), \
   TYPES_s_data (S, D, T), \
   TYPES_d_data (S, D, T)
+
+#define TYPES_h_u8(S, D, T) \
+  D (u16, u8), D (s16, u8), D (f16, u8), D (bf16, u8)
 
 /* _f16_mf8.  */
 #define TYPES_h_float_mf8(S, D, T) \
@@ -1955,6 +2005,10 @@ function_expander::result_mode () const
 #define TYPES_h_poly(S, D, T) \
   S (p16)
 
+/* _p64.  */
+#define TYPES_d_poly(S, D, T) \
+  S (p64)
+
 /* _p128.  */
 #define TYPES_p128(S, D, T) \
   S (p128)
@@ -2009,6 +2063,16 @@ function_expander::result_mode () const
 #define TYPES_neon_mla_lane(S, D, T) \
   TYPES_hs_integer (S, D, T), \
   TYPES_s_float (S, D, T)
+
+/* _p8  _s8  _u8
+	_s16 _u16
+	_s32 _u32 _f32
+   _p64	_s64 _u64 _f64.  */
+#define TYPES_neon_eq(S, D, T) \
+  S (p8),  S (s8),  S (u8), \
+	   S (s16), S (u16), \
+	   S (s32), S (u32), S (f32), \
+  S (p64), S (s64), S (u64), S (f64)
 
 /* _p8 _s8 _u8 _mf8.  */
 #define TYPES_neon_rev16(S, D, T) \
@@ -2107,6 +2171,90 @@ function_expander::result_mode () const
 #define TYPES_neon_luti2_h(S, D, T) \
   S (u16), S (s16), S (f16), S (bf16), S (p16)
 
+#define TYPES_neon_cvt(S, D, T) \
+  D (s32, f32), \
+  D (u32, f32), \
+  D (f32, s32), \
+  D (f32, u32), \
+  D (s64, f64), \
+  D (u64, f64), \
+  D (f64, s64), \
+  D (f64, u64)
+
+#define TYPES_neon_cvt_fp16(S, D, T) \
+  D (f16, s16), \
+  D (f16, u16), \
+  D (s16, f16), \
+  D (u16, f16)
+
+#define TYPES_neon_cvt_rounding(S, D, T) \
+  D (s32, f32), \
+  D (u32, f32), \
+  D (s64, f64), \
+  D (u64, f64)
+
+  #define TYPES_neon_cvt_rounding_fp16(S, D, T) \
+  D (s16, f16), \
+  D (u16, f16)
+
+#define TYPES_neon_cvtd_n(S, D, T) \
+  D (f64, s64), \
+  D (f64, u64), \
+  D (s64, f64), \
+  D (u64, f64)
+
+  #define TYPES_neon_cvts_n(S, D, T) \
+  D (f32, s32), \
+  D (f32, u32), \
+  D (s32, f32), \
+  D (u32, f32)
+
+#define TYPES_neon_cvtd_scalar(S, D, T) \
+  D (s64, f64), \
+  D (u64, f64), \
+  D (f64, s64), \
+  D (f64, u64), \
+  D (s32, f64), \
+  D (u32, f64)
+
+#define TYPES_neon_cvtd_rounding_scalar(S, D, T) \
+  D (s64, f64), \
+  D (u64, f64), \
+  D (s32, f64), \
+  D (u32, f64)
+
+  #define TYPES_neon_cvts_scalar(S, D, T) \
+  D (s32, f32), \
+  D (u32, f32), \
+  D (f32, s32), \
+  D (f32, u32), \
+  D (s64, f32), \
+  D (u64, f32)
+
+#define TYPES_neon_cvts_rounding_scalar(S, D, T) \
+  D (s32, f32), \
+  D (u32, f32), \
+  D (s64, f32), \
+  D (u64, f32)
+
+  #define TYPES_neon_cvt_widen(S, D, T) \
+  D (f32, f16), \
+  D (f64, f32)
+
+#define TYPES_neon_cvt_narrow(S, D, T) \
+  D (f16, f32), \
+  D (f32, f64)
+
+#define TYPES_neon_cvtx_narrow(S, D, T) \
+  D (f32, f64)
+
+#define TYPES_neon_cvtbf16_narrow(S, D, T) \
+  D (bf16, f32)
+
+#define TYPES_neon_cvtbf16_widen(S, D, T) \
+  D (f32, bf16)
+
+
 /* Describe a tuple of type suffixes in which only the first is used.  */
 #define DEF_VECTOR_TYPE(X) \
   { TYPE_SUFFIX_ ## X, NUM_TYPE_SUFFIXES, NUM_TYPE_SUFFIXES }
@@ -2122,13 +2270,13 @@ function_expander::result_mode () const
 /* Create an array that can be used in aarch64-sve-builtins.def to
    select the type suffixes in TYPES_<NAME>.  */
 #define DEF_SVE_TYPES_ARRAY(NAME) \
-  static const type_suffix_triple types_##NAME[] = { \
+  static constexpr type_suffix_triple types_##NAME[] = { \
     TYPES_##NAME (DEF_VECTOR_TYPE, DEF_DOUBLE_TYPE, DEF_TRIPLE_TYPE), \
     { NUM_TYPE_SUFFIXES, NUM_TYPE_SUFFIXES, NUM_TYPE_SUFFIXES } \
   }
 
 /* For functions that don't take any type suffixes.  */
-static const type_suffix_triple types_none[] = {
+static constexpr type_suffix_triple types_none[] = {
   { NUM_TYPE_SUFFIXES, NUM_TYPE_SUFFIXES, NUM_TYPE_SUFFIXES },
   { NUM_TYPE_SUFFIXES, NUM_TYPE_SUFFIXES, NUM_TYPE_SUFFIXES }
 };
@@ -2141,14 +2289,17 @@ DEF_SVE_TYPES_ARRAY (all_float);
 DEF_SVE_TYPES_ARRAY (sd_float);
 DEF_SVE_TYPES_ARRAY (all_signed);
 DEF_SVE_TYPES_ARRAY (all_float_and_signed);
+DEF_SVE_TYPES_ARRAY (all_float_and_signed_no_fp16);
 DEF_SVE_TYPES_ARRAY (all_unsigned);
 DEF_SVE_TYPES_ARRAY (all_integer);
 DEF_SVE_TYPES_ARRAY (b_signed);
 DEF_SVE_TYPES_ARRAY (h_signed);
+DEF_SVE_TYPES_ARRAY (h_unsigned);
 DEF_SVE_TYPES_ARRAY (all_arith);
 DEF_SVE_TYPES_ARRAY (all_arith_no_fp16);
 DEF_SVE_TYPES_ARRAY (all_data);
 DEF_SVE_TYPES_ARRAY (b);
+DEF_SVE_TYPES_ARRAY (b_data);
 DEF_SVE_TYPES_ARRAY (b_unsigned);
 DEF_SVE_TYPES_ARRAY (b_integer);
 DEF_SVE_TYPES_ARRAY (bh_integer);
@@ -2165,6 +2316,7 @@ DEF_SVE_TYPES_ARRAY (h_float);
 DEF_SVE_TYPES_ARRAY (h_float_mf8);
 DEF_SVE_TYPES_ARRAY (h_integer);
 DEF_SVE_TYPES_ARRAY (h_data);
+DEF_SVE_TYPES_ARRAY (h_u8);
 DEF_SVE_TYPES_ARRAY (hs_signed);
 DEF_SVE_TYPES_ARRAY (hs_integer);
 DEF_SVE_TYPES_ARRAY (hs_float);
@@ -2189,6 +2341,7 @@ DEF_SVE_TYPES_ARRAY (sd_integer);
 DEF_SVE_TYPES_ARRAY (sd_data);
 DEF_SVE_TYPES_ARRAY (all_float_and_sd_integer);
 DEF_SVE_TYPES_ARRAY (d_float);
+DEF_SVE_TYPES_ARRAY (d_float_and_signed);
 DEF_SVE_TYPES_ARRAY (d_signed);
 DEF_SVE_TYPES_ARRAY (d_unsigned);
 DEF_SVE_TYPES_ARRAY (d_integer);
@@ -2275,12 +2428,14 @@ DEF_SVE_TYPES_ARRAY (h_poly);
 DEF_SVE_TYPES_ARRAY (bh_poly);
 DEF_SVE_TYPES_ARRAY (bhd_poly);
 DEF_SVE_TYPES_ARRAY (bhdq_poly);
+DEF_SVE_TYPES_ARRAY (d_poly);
 DEF_SVE_TYPES_ARRAY (p128);
 DEF_SVE_TYPES_ARRAY (bhs_neon);
 DEF_SVE_TYPES_ARRAY (bhsd_neon);
 DEF_SVE_TYPES_ARRAY (neon_copy_lane);
 DEF_SVE_TYPES_ARRAY (neon_mla_lane);
 DEF_SVE_TYPES_ARRAY (neon_mla);
+DEF_SVE_TYPES_ARRAY (neon_eq);
 DEF_SVE_TYPES_ARRAY (neon_rev16);
 DEF_SVE_TYPES_ARRAY (neon_rev32);
 DEF_SVE_TYPES_ARRAY (neon_rev64);
@@ -2291,98 +2446,127 @@ DEF_SVE_TYPES_ARRAY (neon_tbl_s8);
 DEF_SVE_TYPES_ARRAY (neon_tbl_other);
 DEF_SVE_TYPES_ARRAY (neon_luti2_b);
 DEF_SVE_TYPES_ARRAY (neon_luti2_h);
+DEF_SVE_TYPES_ARRAY (neon_cvt);
+DEF_SVE_TYPES_ARRAY (neon_cvt_fp16);
+DEF_SVE_TYPES_ARRAY (neon_cvt_rounding);
+DEF_SVE_TYPES_ARRAY (neon_cvt_rounding_fp16);
+DEF_SVE_TYPES_ARRAY (neon_cvtd_n);
+DEF_SVE_TYPES_ARRAY (neon_cvts_n);
+DEF_SVE_TYPES_ARRAY (neon_cvtd_scalar);
+DEF_SVE_TYPES_ARRAY (neon_cvtd_rounding_scalar);
+DEF_SVE_TYPES_ARRAY (neon_cvts_scalar);
+DEF_SVE_TYPES_ARRAY (neon_cvts_rounding_scalar);
+DEF_SVE_TYPES_ARRAY (neon_cvt_widen);
+DEF_SVE_TYPES_ARRAY (neon_cvt_narrow);
+DEF_SVE_TYPES_ARRAY (neon_cvtx_narrow);
+DEF_SVE_TYPES_ARRAY (neon_cvtbf16_narrow);
+DEF_SVE_TYPES_ARRAY (neon_cvtbf16_widen);
 
-static const group_suffix_index groups_none[] = {
+static constexpr group_suffix_index groups_none[] = {
   GROUP_none, NUM_GROUP_SUFFIXES
 };
 
-static const group_suffix_index groups_x2[] = { GROUP_x2, NUM_GROUP_SUFFIXES };
+static constexpr group_suffix_index groups_x2[] = {
+  GROUP_x2, NUM_GROUP_SUFFIXES
+};
 
-static const group_suffix_index groups_x12[] = {
+static constexpr group_suffix_index groups_x12[] = {
   GROUP_none, GROUP_x2, NUM_GROUP_SUFFIXES
 };
 
-static const group_suffix_index groups_x4[] = { GROUP_x4, NUM_GROUP_SUFFIXES };
+static constexpr group_suffix_index groups_x4[] = {
+  GROUP_x4, NUM_GROUP_SUFFIXES
+};
 
-static const group_suffix_index groups_x24[] = {
+static constexpr group_suffix_index groups_x23[] = {
+  GROUP_x2, GROUP_x3, NUM_GROUP_SUFFIXES
+};
+
+static constexpr group_suffix_index groups_x14[] = {
+  GROUP_none, GROUP_x4, NUM_GROUP_SUFFIXES
+};
+
+static constexpr group_suffix_index groups_x24[] = {
   GROUP_x2, GROUP_x4, NUM_GROUP_SUFFIXES
 };
 
-static const group_suffix_index groups_x124[] = {
+static constexpr group_suffix_index groups_x124[] = {
   GROUP_none, GROUP_x2, GROUP_x4, NUM_GROUP_SUFFIXES
 };
 
-static const group_suffix_index groups_x1234[] = {
+static constexpr group_suffix_index groups_x1234[] = {
   GROUP_none, GROUP_x2, GROUP_x3, GROUP_x4, NUM_GROUP_SUFFIXES
 };
 
-static const group_suffix_index groups_vg1x2[] = {
+static constexpr group_suffix_index groups_vg1x2[] = {
   GROUP_vg1x2, NUM_GROUP_SUFFIXES
 };
 
-static const group_suffix_index groups_vg1x4[] = {
+static constexpr group_suffix_index groups_vg1x4[] = {
   GROUP_vg1x4, NUM_GROUP_SUFFIXES
 };
 
-static const group_suffix_index groups_vg1x24[] = {
+static constexpr group_suffix_index groups_vg1x24[] = {
   GROUP_vg1x2, GROUP_vg1x4, NUM_GROUP_SUFFIXES
 };
 
-static const group_suffix_index groups_vg2[] = {
+static constexpr group_suffix_index groups_vg2[] = {
   GROUP_vg2x1, GROUP_vg2x2, GROUP_vg2x4, NUM_GROUP_SUFFIXES
 };
 
-static const group_suffix_index groups_vg4[] = {
+static constexpr group_suffix_index groups_vg4[] = {
   GROUP_vg4x1, GROUP_vg4x2, GROUP_vg4x4, NUM_GROUP_SUFFIXES
 };
 
-static const group_suffix_index groups_vg24[] = {
+static constexpr group_suffix_index groups_vg24[] = {
   GROUP_vg2, GROUP_vg4, NUM_GROUP_SUFFIXES
 };
 
 /* Used by functions that have no governing predicate.  */
-static const predication_index preds_none[] = { PRED_none, NUM_PREDS };
+static constexpr predication_index preds_none[] = { PRED_none, NUM_PREDS };
 
 /* Used by functions that have a governing predicate but do not have an
    explicit suffix.  */
-static const predication_index preds_implicit[] = { PRED_implicit, NUM_PREDS };
+static constexpr predication_index preds_implicit[] = {
+  PRED_implicit, NUM_PREDS
+};
 
 /* Used by functions that only support "_m" predication.  */
-static const predication_index preds_m[] = { PRED_m, NUM_PREDS };
+static constexpr predication_index preds_m[] = { PRED_m, NUM_PREDS };
 
 /* Used by functions that allow merging and "don't care" predication,
    but are not suitable for predicated MOVPRFX.  */
-static const predication_index preds_mx[] = {
+static constexpr predication_index preds_mx[] = {
   PRED_m, PRED_x, NUM_PREDS
 };
 
 /* Used by functions that allow merging, zeroing and "don't care"
    predication.  */
-static const predication_index preds_mxz[] = {
+static constexpr predication_index preds_mxz[] = {
   PRED_m, PRED_x, PRED_z, NUM_PREDS
 };
 
 /* Used by functions that have the mxz predicated forms above, and in addition
    have an unpredicated form.  */
-static const predication_index preds_mxz_or_none[] = {
+static constexpr predication_index preds_mxz_or_none[] = {
   PRED_m, PRED_x, PRED_z, PRED_none, NUM_PREDS
 };
 
 /* Used by functions that allow merging and zeroing predication but have
    no "_x" form.  */
-static const predication_index preds_mz[] = { PRED_m, PRED_z, NUM_PREDS };
+static constexpr predication_index preds_mz[] = { PRED_m, PRED_z, NUM_PREDS };
 
 /* Used by functions that have an unpredicated form and a _z predicated
    form.  */
-static const predication_index preds_z_or_none[] = {
+static constexpr predication_index preds_z_or_none[] = {
   PRED_z, PRED_none, NUM_PREDS
 };
 
 /* Used by (mostly predicate) functions that only support "_z" predication.  */
-static const predication_index preds_z[] = { PRED_z, NUM_PREDS };
+static constexpr predication_index preds_z[] = { PRED_z, NUM_PREDS };
 
 /* Used by SME instructions that always merge into ZA.  */
-static const predication_index preds_za_m[] = { PRED_za_m, NUM_PREDS };
+static constexpr predication_index preds_za_m[] = { PRED_za_m, NUM_PREDS };
 
 void build_all (function_builder &b, const char *signature,
 		const function_group_info &group,

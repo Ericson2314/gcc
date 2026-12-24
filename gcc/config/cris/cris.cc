@@ -2072,6 +2072,15 @@ cris_rtx_costs (rtx x, machine_mode mode, int outer_code, int opno,
       return true;
 
     default:
+      /* If this is a cstore or cbranch, but not with 0 in the second
+	 operand of the comparison, then raise the cost 1 unit.  This
+	 way, we avoid eliminating a canonical variant, which would
+	 get us something that doesn't fit the cmpelim pass.  */
+      if (((outer_code == SET && opno == 1)
+	   || (outer_code == IF_THEN_ELSE && opno == 0))
+	  && COMPARISON_P (x)
+	  && XEXP (x, 1) != const0_rtx)
+	*total = *total + 1;
       return false;
     }
 }
@@ -2706,6 +2715,13 @@ cris_split_constant (HOST_WIDE_INT wval, enum rtx_code code,
 {
   int32_t ival = (int32_t) wval;
   uint32_t uval = (uint32_t) wval;
+
+  /* Certain operands for certain operations can be improved here for
+     DImode (too), like dropping "and" of all-ones parts.  However,
+     trivially separable operations (and, or) are typically split when
+     this code runs, so that seems less worthwhile.  */
+  if (GET_MODE_SIZE (mode) > UNITS_PER_WORD)
+    return 0;
 
   /* Can we do with two addq or two subq, improving chances of filling a
      delay-slot?  At worst, we break even, both performance and

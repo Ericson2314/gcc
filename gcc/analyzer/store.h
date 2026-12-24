@@ -106,7 +106,7 @@ along with GCC; see the file COPYING3.  If not see
 	 |                │  │     ├─ value_range: {[irange] char VARYING}
 	 |                │  │     ╰─ m_reg: (601): ‘char’: decl_region(‘a_48(D)’)
 	 |                │  │        ╰─ parent: (522): frame_region(‘test_1’, index: 0, depth: 1)
-	 |                │  │           ╰─ parent: (1): stack region
+	 |                │  │           ╰─ parent: (1): memory_space_region (stack)
 	 |                │  │              ╰─ parent: (0): root region
 	 |                │  ╰─ [byte 3]: (613): bit_vector_from_svalue[size: 1 byte]
 	 |                │     ╰─ m_sval: (612): ‘char’: initial_svalue
@@ -145,7 +145,7 @@ along with GCC; see the file COPYING3.  If not see
 	 |                │  │     ├─ value_range: {[irange] char VARYING}
 	 |                │  │     ╰─ m_reg: (601): ‘char’: decl_region(‘a_48(D)’)
 	 |                │  │        ╰─ parent: (522): frame_region(‘test_1’, index: 0, depth: 1)
-	 |                │  │           ╰─ parent: (1): stack region
+	 |                │  │           ╰─ parent: (1): memory_space_region (stack)
 	 |                │  │              ╰─ parent: (0): root region
 	 |                │  ╰─ [byte 3]: (645): bit_vector_from_svalue[size: 1 byte]
 	 |                │     ╰─ m_sval: (644): ‘char’: initial_svalue
@@ -179,7 +179,7 @@ along with GCC; see the file COPYING3.  If not see
 	 |                │  │  │        ├─ value_range: {[irange] int VARYING}
 	 |                │  │  │        ╰─ m_reg: (564): ‘int’: decl_region(‘i_61(D)’)
 	 |                │  │  │           ╰─ parent: (522): frame_region(‘test_1’, index: 0, depth: 1)
-	 |                │  │  │              ╰─ parent: (1): stack region
+	 |                │  │  │              ╰─ parent: (1): memory_space_region (stack)
 	 |                │  │  │                 ╰─ parent: (0): root region
 	 |                │  │  ╰─ size: (11): concrete_scalar<bits>: 8
 	 |                │  ╰─ (657): bit_vector_from_svalue[size: 1 byte]
@@ -236,7 +236,7 @@ along with GCC; see the file COPYING3.  If not see
 	 |                │  │  │        ├─ value_range: {[irange] int VARYING}
 	 |                │  │  │        ╰─ m_reg: (583): ‘int’: decl_region(‘j_68(D)’)
 	 |                │  │  │           ╰─ parent: (522): frame_region(‘test_1’, index: 0, depth: 1)
-	 |                │  │  │              ╰─ parent: (1): stack region
+	 |                │  │  │              ╰─ parent: (1): memory_space_region (stack)
 	 |                │  │  │                 ╰─ parent: (0): root region
 	 |                │  │  ╰─ size: (11): concrete_scalar<bits>: 8
 	 |                │  ╰─ (676): bit_vector_from_svalue[size: 1 byte]
@@ -284,7 +284,7 @@ along with GCC; see the file COPYING3.  If not see
 	 |                │        ├─ value_range: {[irange] char VARYING}
 	 |                │        ╰─ m_reg: (686): ‘char’: decl_region(‘f_74(D)’)
 	 |                │           ╰─ parent: (522): frame_region(‘test_1’, index: 0, depth: 1)
-	 |                │              ╰─ parent: (1): stack region
+	 |                │              ╰─ parent: (1): memory_space_region (stack)
 	 |                │                 ╰─ parent: (0): root region
 	 |                ╰─ baseline: (690): untracked_bit_contents
 	 |                   ╰─ maybe live values
@@ -573,12 +573,11 @@ struct byte_range
 };
 
 /* All of the bindings within a store for regions that share the same
-   base region.
+   cluster region.
 
    Invariants:
-   - the region must be a base region
-   - region->tracked_p () must be true
-   - region->symbolic_for_unknown_ptr_p () must be false (we must not be
+   - cluster_reg->tracked_p () must be true
+   - cluster_reg->symbolic_for_unknown_ptr_p () must be false (we must not be
      dereferencing an UNKNOWN ptr).  */
 
 class binding_cluster
@@ -587,7 +586,7 @@ public:
   friend class store;
 
   binding_cluster (symbolic::node_manager &node_mgr,
-		   const region *base_region,
+		   const cluster_region &cluster_reg,
 		   const symbolic::bit_contents &contents);
   binding_cluster (const binding_cluster &other);
   binding_cluster& operator=(const binding_cluster &other);
@@ -602,7 +601,8 @@ public:
 
   bool symbolic_p () const;
 
-  const region *get_base_region () const { return m_base_region; }
+  const cluster_region &
+  get_region () const { return m_cluster_reg; }
 
   void dump () const;
 
@@ -667,7 +667,7 @@ public:
 
   void get_representative_path_vars (const region_model *model,
 				     value_set *visited,
-				     const region *base_reg,
+				     const cluster_region &cluster_reg,
 				     const svalue *sval,
 				     logger *logger,
 				     auto_vec<path_var> *out_pvs) const;
@@ -682,7 +682,7 @@ public:
 private:
   symbolic::node_manager &m_node_mgr;
 
-  const region *m_base_region;
+  const cluster_region &m_cluster_reg;
 
   const symbolic::bit_contents *m_contents;
 
@@ -708,7 +708,7 @@ private:
 class store
 {
 public:
-  typedef hash_map <const region *, binding_cluster *> cluster_map_t;
+  typedef hash_map <const cluster_region *, binding_cluster *> cluster_map_t;
 
   store (symbolic::node_manager &node_mgr);
   store (const store &other);
@@ -739,7 +739,7 @@ public:
 	    baseline_state bs) const;
 
   const symbolic::bit_contents &
-  get_bit_contents (const region &base_reg,
+  get_bit_contents (const cluster_region &cluster_reg,
 		    baseline_state bs) const;
 
   bool called_unknown_fn_p () const { return m_called_unknown_fn; }
@@ -757,51 +757,50 @@ public:
 	    const region_model &model);
 
   void
-  set_bit_contents_raw (const region &base_reg,
+  set_bit_contents_raw (const cluster_region &cluster_reg,
 			const symbolic::bit_contents &bc,
 			const region_model &model);
 
   void clobber_region (const region *reg,
 		       baseline_state bs,
 		       region_model_manager &rmm);
-  void purge_region (const region *reg);
+  void purge_cluster_region (const cluster_region &cluster_reg);
   void mark_region_as_unknown (const region *reg,
-			       baseline_state bs,
 			       uncertainty_t *uncertainty,
 			       const region_model &model);
   void purge_state_involving (const symbolic::node &node);
 
-  const binding_cluster *get_cluster (const region *base_reg) const;
-  binding_cluster *get_cluster (const region *base_reg);
+  const binding_cluster *get_cluster (const cluster_region &cluster_reg) const;
+  binding_cluster *get_cluster (const cluster_region &cluster_reg);
   binding_cluster *
-  get_or_create_cluster (const region *base_reg,
+  get_or_create_cluster (const cluster_region *cluster_reg,
 			 baseline_state bs);
-  void purge_cluster (const region *base_reg);
 
   template <typename T>
-  void for_each_cluster (void (*cb) (const region *base_reg, T user_data),
+  void for_each_cluster (void (*cb) (const cluster_region &cluster_reg,
+				     T user_data),
 			 T user_data) const
   {
     for (cluster_map_t::iterator iter = m_cluster_map.begin ();
 	 iter != m_cluster_map.end (); ++iter)
-      cb ((*iter).first, user_data);
+      cb (*(*iter).first, user_data);
   }
 
   static bool can_merge_p (const store *store_a, const store *store_b,
 			   store *out_store, 
 			   model_merger *merger);
 
-  void mark_as_escaped (const region *base_reg,
+  void mark_as_escaped (const cluster_region *cluster_reg,
 			baseline_state bs);
   void on_unknown_fncall (const gcall &call, 
 			  const conjured_purge &p);
   void
-  mark_region_as_conjured (const region &base_reg,
+  mark_region_as_conjured (const cluster_region &cluster_reg,
 			   baseline_state bs,
 			   const gimple &stmt,
 			   const conjured_purge &p);
 
-  bool escaped_p (const region *reg) const;
+  bool escaped_p (const cluster_region &reg) const;
 
   void get_representative_path_vars (const region_model *model,
 				     value_set *visited,
@@ -812,9 +811,10 @@ public:
   cluster_map_t::iterator begin () const { return m_cluster_map.begin (); }
   cluster_map_t::iterator end () const { return m_cluster_map.end (); }
 
-  tristate eval_alias (const region *base_reg_a,
-		       const region *base_reg_b,
-		       const region_model &model) const;
+  tristate
+  eval_alias (const cluster_region &cluster_reg_a,
+	      const cluster_region &cluster_reg_b,
+	      const region_model &model) const;
 
   void canonicalize ();
   void loop_replay_fixup (const store *other_store,
@@ -825,7 +825,7 @@ public:
 			    const store &summary);
   bool replay_call_summary_cluster (call_summary_replay &r,
 				    const store &summary,
-				    const region *base_reg);
+				    const cluster_region *base_reg);
   bool
   replay_call_summary_bit_contents (call_summary_replay &r,
 				    const store &summary,
@@ -841,17 +841,18 @@ public:
 	       const region_model &model) const;
 
   const symbolic::bit_contents &
-  get_implicit_contents (const region &base_reg,
+  get_implicit_contents (const cluster_region &cluster_reg,
 			 baseline_state bs) const;
 
 private:
   const symbolic::bit_contents &
-  get_baseline_contents (const region &base_reg,
+  get_baseline_contents (const cluster_region &cluster_reg,
 			 baseline_state bs) const;
 
-  tristate eval_alias_1 (const region *base_reg_a,
-			 const region *base_reg_b,
-			 const region_model &model) const;
+  tristate
+  eval_alias_1 (const cluster_region &cluster_reg_a,
+		const cluster_region &cluster_reg_b,
+		const region_model &model) const;
 
   symbolic::node_manager &m_node_mgr;
 

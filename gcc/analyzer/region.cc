@@ -47,6 +47,31 @@ along with GCC; see the file COPYING3.  If not see
 
 namespace ana {
 
+const char *
+get_dump_name (memory_space mem_space)
+{
+  switch (mem_space)
+    {
+    default: gcc_unreachable ();
+    case memory_space::unknown:
+      return "unknown";
+    case memory_space::code:
+      return "code";
+    case memory_space::globals:
+      return "globals";
+    case memory_space::stack:
+      return "stack";
+    case memory_space::heap:
+      return "heap";
+    case memory_space::read_only_data:
+      return "read-only-data";
+    case memory_space::thread_local_:
+      return "thread-local";
+    case memory_space::private_:
+      return "private";
+    }
+}
+
 /* class region and its various subclasses.  */
 
 /* class region.  */
@@ -74,56 +99,6 @@ add_dump_widget_children (text_art::tree_widget &w,
   add_dump_widget_children_for_region (w, nds);
   if (m_parent)
     w.add_child (m_parent->make_dump_widget (nds, "parent"));
-}
-
-/* Determine the base region for this region: when considering bindings
-   for this region, the base region is the ancestor which identifies
-   which cluster they should be partitioned into.
-   Regions within the same struct/union/array are in the same cluster.
-   Different decls are in different clusters.  */
-
-const region *
-region::get_base_region () const
-{
-  const region *iter = this;
-  while (iter)
-    {
-      switch (iter->get_kind ())
-	{
-	case RK_FIELD:
-	case RK_ELEMENT:
-	case RK_OFFSET:
-	case RK_SIZED:
-	case RK_BIT_RANGE:
-	case RK_CAST:
-	  iter = iter->get_parent_region ();
-	  continue;
-	default:
-	  return iter;
-	}
-    }
-  return iter;
-}
-
-/* Return true if get_base_region() == this for this region.  */
-
-bool
-region::base_region_p () const
-{
-  switch (get_kind ())
-    {
-    /* Region kinds representing a descendent of a base region.  */
-    case RK_FIELD:
-    case RK_ELEMENT:
-    case RK_OFFSET:
-    case RK_SIZED:
-    case RK_CAST:
-    case RK_BIT_RANGE:
-      return false;
-
-    default:
-      return true;
-    }
 }
 
 /* Return true if this region is ELDER or one of its descendents.  */
@@ -157,49 +132,6 @@ region::maybe_get_frame_region () const
   return nullptr;
 }
 
-/* Get the memory space of this region.  */
-
-memory_space
-region::get_memory_space () const
-{
-  const region *iter = this;
-  while (iter)
-    {
-      switch (iter->get_kind ())
-	{
-	default:
-	  break;
-	case RK_GLOBALS:
-	  return memory_space::globals;
-	case RK_CODE:
-	case RK_FUNCTION:
-	case RK_LABEL:
-	  return memory_space::code;
-	case RK_FRAME:
-	case RK_STACK:
-	case RK_ALLOCA:
-	  return memory_space::stack;
-	case RK_HEAP:
-	case RK_HEAP_ALLOCATED:
-	  return memory_space::heap;
-	case RK_STRING:
-	  return memory_space::read_only_data;
-	case RK_PRIVATE:
-	  return memory_space::private_;
-	case RK_SYMBOLIC:
-	  {
-	    auto *sym_reg = as_a<const symbolic_region *> (iter);
-	    const svalue *sval = sym_reg->get_pointer ();
-	    if (auto *sym_ptr = sval->maybe_get_symbolic_pointer ())
-	      return sym_ptr->get_base_region ().get_memory_space ();
-	  }
-	  break;
-	}
-      iter = iter->get_parent_region ();
-    }
-  return memory_space::unknown;
-}
-
 /* Subroutine for use by region_model_manager::get_or_create_initial_value.
    Return true if this region has an initial_svalue.
    Return false if attempting to use INIT_VAL(this_region) should give
@@ -208,10 +140,10 @@ region::get_memory_space () const
 bool
 region::can_have_initial_svalue_p () const
 {
-  const region *base_reg = get_base_region ();
+  const cluster_region *cluster_reg = get_cluster_region ();
 
   /* Check for memory spaces that are uninitialized by default.  */
-  memory_space mem_space = base_reg->get_memory_space ();
+  memory_space mem_space = cluster_reg->get_memory_space ();
   switch (mem_space)
     {
     default:
@@ -221,6 +153,7 @@ region::can_have_initial_svalue_p () const
     case memory_space::globals:
     case memory_space::read_only_data:
     case memory_space::private_:
+    case memory_space::thread_local_:
       /* Such regions have initial_svalues.  */
       return true;
 
@@ -229,7 +162,7 @@ region::can_have_initial_svalue_p () const
       return false;
 
     case memory_space::stack:
-      if (tree decl = base_reg->maybe_get_decl ())
+      if (tree decl = cluster_reg->maybe_get_decl ())
 	{
 	  /* See the assertion in frame_region::get_region_for_local for the
 	     tree codes we need to handle here.  */
@@ -281,7 +214,7 @@ region::get_initial_value_at_main (region_model_manager *mgr) const
 const svalue *
 region::calc_initial_value_at_main (region_model_manager *mgr) const
 {
-  if (auto decl_reg = get_base_region ()->dyn_cast_decl_region ())
+  if (auto decl_reg = get_cluster_region ()->dyn_cast_decl_region ())
     {
       /* Attempt to get the initializer value for base_reg.  */
       if (const svalue *base_reg_init
@@ -489,6 +422,23 @@ get_field_at_bit_offset (tree record_type, concrete_bit_offset bit_offset)
   return last_field;
 }
 
+/* Return true if REG_TYPE and TYPE are integral types of the same
+   width and RANGE covers all of it, so that the bits can simply be
+   reinterpreted as TYPE (e.g. "long" as "unsigned int" on ILP32
+   targets).  */
+
+static bool
+same_width_integral_view_p (tree reg_type, tree type,
+			    const concrete_bit_range &range)
+{
+  return (reg_type
+	  && type
+	  && INTEGRAL_TYPE_P (reg_type)
+	  && INTEGRAL_TYPE_P (type)
+	  && TYPE_PRECISION (reg_type) == TYPE_PRECISION (type)
+	  && range.get_size () == concrete_bit_size (TYPE_PRECISION (type)));
+}
+
 /* Populate *OUT with descendent regions of type TYPE that match
    RELATIVE_BIT_RANGE within this region.
    If TYPE is null, then don't check for matching types, just bit ranges.  */
@@ -503,11 +453,6 @@ region::get_subregions_for_bit_range (region_model_manager *mgr,
     return;
   if (relative_bit_range.get_start_offset () == 0_bits)
     {
-      if (type && types_compatible_p (get_type (), type))
-	{
-	  out->safe_push (this);
-	  return;
-	}
       if (type == NULL_TREE)
 	{
 	  // For the null type case, check extents of this region
@@ -519,6 +464,17 @@ region::get_subregions_for_bit_range (region_model_manager *mgr,
 		out->safe_push (this);
 		return;
 	      }
+	}
+      else if (types_compatible_p (get_type (), type))
+	{
+	  out->safe_push (this);
+	  return;
+	}
+      else if (same_width_integral_view_p (get_type (), type,
+					   relative_bit_range))
+	{
+	  out->safe_push (mgr->get_cast_region (this, type));
+	  return;
 	}
     }
   switch (TREE_CODE (get_type ()))
@@ -601,7 +557,7 @@ symbolic::memory_offset
 region::calc_memory_offset (symbolic::node_manager &mgr) const
 {
   const region *iter_region = this;
-  const region *base_region = nullptr;
+  const cluster_region *cluster_reg = nullptr;
 
   auto &bit_mgr = mgr.get_scalars ().get_bits ();
   const symbolic::scalar<integer_with_unit<units::bit>> *accum_bit_offset
@@ -637,7 +593,7 @@ region::calc_memory_offset (symbolic::node_manager &mgr) const
 	    if (auto *sym_ptr
 		  = sym_reg->get_pointer ()->maybe_get_symbolic_pointer ())
 	      {
-		base_region = &sym_ptr->get_base_region ();
+		cluster_reg = &sym_ptr->get_cluster_region ();
 		iter_region = nullptr;
 		accum_bit_offset
 		  = &(*accum_bit_offset
@@ -648,15 +604,19 @@ region::calc_memory_offset (symbolic::node_manager &mgr) const
 	  /* Fall through.  */
 
 	default:
-	  base_region = iter_region;
+	  /* We should only hit this for cluster_regions; we
+	     shouldn't be attempting to calculate offsets for
+	     regions such as memory_space_region.  */
+	  cluster_reg = iter_region->get_cluster_region ();
+	  gcc_assert (cluster_reg == iter_region);
 	  iter_region = nullptr;
 	  break;
 	}
     }
 
-  gcc_assert (base_region);
+  gcc_assert (cluster_reg);
 
-  return symbolic::memory_offset (*base_region, *accum_bit_offset);
+  return symbolic::memory_offset (*cluster_reg, *accum_bit_offset);
 }
 
 /* Get the symbolic::memory_range for this region.  */
@@ -672,7 +632,7 @@ region::calc_memory_range (symbolic::node_manager &mgr) const
     size = &bit_mgr.get_unknown ();
 
   return symbolic::memory_range
-    (mem_offset.get_base_region (),
+    (mem_offset.get_cluster_region (),
      symbolic_bit_range (mem_offset.get_bit_offset (), *size));
 }
 
@@ -683,7 +643,7 @@ symbolic::pointer
 region::calc_pointer (symbolic::node_manager &mgr) const
 {
   const region *iter_region = this;
-  const region *base_region = nullptr;
+  const cluster_region *cluster_reg = nullptr;
 
   auto &byte_mgr = mgr.get_scalars ().get_bytes ();
   const symbolic::pointer::symbolic_byte_offset *accum_byte_offset
@@ -718,7 +678,7 @@ region::calc_pointer (symbolic::node_manager &mgr) const
 	      = as_a<const symbolic_region *> (iter_region);
 	    if (auto *sym_ptr = sym_reg->get_pointer ()->maybe_get_symbolic_pointer ())
 	      {
-		base_region = &sym_ptr->get_base_region ();
+		cluster_reg = &sym_ptr->get_cluster_region ();
 		iter_region = nullptr;
 		accum_byte_offset
 		  = &(*accum_byte_offset + sym_ptr->get_byte_offset ());
@@ -728,15 +688,19 @@ region::calc_pointer (symbolic::node_manager &mgr) const
 	  /* Fall through.  */
 
 	default:
-	  base_region = iter_region;
+	  /* We should only hit this for cluster_regions; we
+	     shouldn't be attempting to calculate pointers to
+	     regions such as memory_space_region.  */
+	  cluster_reg = iter_region->get_cluster_region ();
+	  gcc_assert (cluster_reg == iter_region);
 	  iter_region = nullptr;
 	  break;
 	}
     }
 
-  gcc_assert (base_region);
+  gcc_assert (cluster_reg);
 
-  return symbolic::pointer (*base_region,
+  return symbolic::pointer (*cluster_reg,
 			    *accum_byte_offset);
 }
 
@@ -873,9 +837,17 @@ region::is_named_decl_p (const char *decl_name) const
 
 /* region's ctor.  */
 
-region::region (complexity c, symbolic::node::id_t id, const region *parent, tree type)
+region::region (complexity c,
+		symbolic::node::id_t id,
+		const region *parent,
+		const cluster_region *cluster_reg,
+		memory_space mem_space,
+		tree type)
 : symbolic::node (c, id),
-  m_parent (parent), m_type (type),
+  m_parent (parent),
+  m_cluster_reg (cluster_reg),
+  m_mem_space (mem_space),
+  m_type (type),
   m_cached_memory_range (nullptr),
   m_cached_init_sval_at_main (nullptr)
 {
@@ -1027,7 +999,7 @@ tree_cmp (const void *p1, const void *p2)
   return tree_cmp (t1, t2);
 }
 
-/* class frame_region : public space_region.  */
+/* class frame_region : public region.  */
 
 frame_region::~frame_region ()
 {
@@ -1142,88 +1114,49 @@ frame_region::get_region_for_local (region_model_manager *mgr,
   if (decl_region **slot = mutable_locals.get (expr))
     return *slot;
   decl_region *reg
-    = new decl_region (mgr->alloc_node_id (), this, expr);
+    = new decl_region (mgr->alloc_node_id (), *this, expr);
   mutable_locals.put (expr, reg);
   return reg;
 }
 
-/* class globals_region : public space_region.  */
+/* class memory_space_region : public space_region.  */
 
-/* Implementation of region::dump_to_pp vfunc for globals_region.  */
+/* Implementation of region::dump_to_pp vfunc for memory_space_region.  */
 
 void
-globals_region::dump_to_pp (pretty_printer *pp, bool simple) const
+memory_space_region::dump_to_pp (pretty_printer *pp, bool) const
 {
-  if (simple)
-    pp_string (pp, "::");
-  else
-    pp_string (pp, "globals");
+  pp_string (pp, get_dump_name (get_memory_space ()));
 }
 
 void
-globals_region::print_region_for_dump_widget_label (pretty_printer *pp) const
+memory_space_region::print_region_for_dump_widget_label (pretty_printer *pp) const
 {
-  pp_string (pp, "globals");
+  pp_printf (pp, "memory_space_region (%s)",
+	     get_dump_name (get_memory_space ()));
 }
 
 void
-globals_region::accept_node_visitor (symbolic::node_visitor &v) const
+memory_space_region::accept_node_visitor (symbolic::node_visitor &v) const
 {
   if (v.visit_region (*this))
     get_parent_region ()->accept_node_visitor (v);
 }
 
 std::unique_ptr<json::object>
-globals_region::to_json () const
+memory_space_region::to_json () const
 {
-  return region::make_json_obj ("globals_region");
+  return region::make_json_obj ("memory_space_region");
 }
 
 std::unique_ptr<diagnostics::markup::node>
-globals_region::make_markup_node (symbolic::markup_context &) const
+memory_space_region::make_markup_node (symbolic::markup_context &) const
 {
-  return diagnostics::markup::make_text_node ("globals_region");
+  return diagnostics::markup::make_text_node
+    (get_dump_name (get_memory_space ()));
 }
 
-/* class code_region : public map_region.  */
-
-/* Implementation of region::dump_to_pp vfunc for code_region.  */
-
-void
-code_region::dump_to_pp (pretty_printer *pp, bool simple) const
-{
-  if (simple)
-    pp_string (pp, "code region");
-  else
-    pp_string (pp, "code_region()");
-}
-
-void
-code_region::print_region_for_dump_widget_label (pretty_printer *pp) const
-{
-  pp_string (pp, "code region");
-}
-
-void
-code_region::accept_node_visitor (symbolic::node_visitor &v) const
-{
-  if (v.visit_region (*this))
-    get_parent_region ()->accept_node_visitor (v);
-}
-
-std::unique_ptr<json::object>
-code_region::to_json () const
-{
-  return region::make_json_obj ("code_region");
-}
-
-std::unique_ptr<diagnostics::markup::node>
-code_region::make_markup_node (symbolic::markup_context &) const
-{
-  return diagnostics::markup::make_text_node ("code_region");
-}
-
-/* class function_region : public region.  */
+/* class function_region : public cluster_region.  */
 
 /* Implementation of region::dump_to_pp vfunc for function_region.  */
 
@@ -1319,88 +1252,16 @@ label_region::make_markup_node (symbolic::markup_context &) const
   return diagnostics::markup::make_text_node ("label_region");
 }
 
-/* class stack_region : public region.  */
-
-/* Implementation of region::dump_to_pp vfunc for stack_region.  */
-
-void
-stack_region::dump_to_pp (pretty_printer *pp, bool simple) const
-{
-  if (simple)
-    pp_string (pp, "stack region");
-  else
-    pp_string (pp, "stack_region()");
-}
-
-void
-stack_region::print_region_for_dump_widget_label (pretty_printer *pp) const
-{
-  pp_string (pp, "stack region");
-}
-
-void
-stack_region::accept_node_visitor (symbolic::node_visitor &v) const
-{
-  if (v.visit_region (*this))
-    get_parent_region ()->accept_node_visitor (v);
-}
-
-std::unique_ptr<json::object>
-stack_region::to_json () const
-{
-  return region::make_json_obj ("stack_region");
-}
-
-std::unique_ptr<diagnostics::markup::node>
-stack_region::make_markup_node (symbolic::markup_context &) const
-{
-  return diagnostics::markup::make_text_node ("stack_region");
-}
-
-/* class heap_region : public region.  */
-
-/* Implementation of region::dump_to_pp vfunc for heap_region.  */
-
-void
-heap_region::dump_to_pp (pretty_printer *pp, bool simple) const
-{
-  if (simple)
-    pp_string (pp, "heap region");
-  else
-    pp_string (pp, "heap_region()");
-}
-
-void
-heap_region::print_region_for_dump_widget_label (pretty_printer *pp) const
-{
-  pp_string (pp, "heap_region");
-}
-
-void
-heap_region::accept_node_visitor (symbolic::node_visitor &v) const
-{
-  if (v.visit_region (*this))
-    get_parent_region ()->accept_node_visitor (v);
-}
-
-std::unique_ptr<json::object>
-heap_region::to_json () const
-{
-  return region::make_json_obj ("heap_region");
-}
-
-std::unique_ptr<diagnostics::markup::node>
-heap_region::make_markup_node (symbolic::markup_context &) const
-{
-  return diagnostics::markup::make_text_node ("heap_region");
-}
-
 /* class root_region : public region.  */
 
 /* root_region's ctor.  */
 
 root_region::root_region (symbolic::node::id_t id)
-: region (complexity (1, 1), id, nullptr, NULL_TREE)
+: region (complexity (1, 1), id,
+	  nullptr, // the root region has no parent
+	  nullptr, // no cluster
+	  memory_space::unknown,
+	  NULL_TREE)
 {
 }
 
@@ -1439,54 +1300,29 @@ root_region::make_markup_node (symbolic::markup_context &) const
   return diagnostics::markup::make_text_node ("root_region");
 }
 
-/* class thread_local_region : public space_region.  */
-
-void
-thread_local_region::dump_to_pp (pretty_printer *pp, bool simple) const
-{
-  if (simple)
-    pp_string (pp, "thread_local_region");
-  else
-    pp_string (pp, "thread_local_region()");
-}
-
-void
-thread_local_region::print_region_for_dump_widget_label (pretty_printer *pp) const
-{
-  pp_string (pp, "thread_local_region");
-}
-
-void
-thread_local_region::accept_node_visitor (symbolic::node_visitor &v) const
-{
-  if (v.visit_region (*this))
-    get_parent_region ()->accept_node_visitor (v);
-}
-
-std::unique_ptr<json::object>
-thread_local_region::to_json () const
-{
-  return region::make_json_obj ("thread_local_region");
-}
-
-std::unique_ptr<diagnostics::markup::node>
-thread_local_region::make_markup_node (symbolic::markup_context &) const
-{
-  return diagnostics::markup::make_text_node ("thread_local_region");
-}
-
-/* class symbolic_region : public map_region.  */
+/* class symbolic_region : public cluster_region.  */
 
 /* symbolic_region's ctor.  */
 
-symbolic_region::symbolic_region (symbolic::node::id_t id, region *parent,
+symbolic_region::symbolic_region (symbolic::node::id_t id,
+				  const region &parent,
 				  const svalue *sval_ptr)
-: region (complexity::from_pair (parent, sval_ptr), id, parent,
-	  (sval_ptr->get_type ()
-	   ? TREE_TYPE (sval_ptr->get_type ())
-	   : NULL_TREE)),
+: cluster_region (complexity::from_pair (&parent, sval_ptr), id, parent,
+		  calc_memory_space (parent, *sval_ptr),
+		  (sval_ptr->get_type ()
+		   ? TREE_TYPE (sval_ptr->get_type ())
+		   : NULL_TREE)),
   m_sval_ptr (sval_ptr)
 {
+}
+
+memory_space
+symbolic_region::calc_memory_space (const region &parent,
+				    const svalue &sval_ptr)
+{
+  if (auto *sym_ptr = sval_ptr.maybe_get_symbolic_pointer ())
+    return sym_ptr->get_cluster_region ().get_memory_space ();
+  return parent.get_memory_space ();
 }
 
 /* Implementation of region::accept vfunc for symbolic_region.  */
@@ -1562,7 +1398,7 @@ symbolic_region::make_markup_node (symbolic::markup_context &) const
   return diagnostics::markup::make_text_node ("symbolic_region");
 }
 
-/* class decl_region : public region.  */
+/* class decl_region : public cluster_region.  */
 
 /* Implementation of region::dump_to_pp vfunc for decl_region.  */
 
@@ -2336,7 +2172,7 @@ maybe_get_byte_offset_relative_to_parent (region_model_manager &) const
   return nullptr;
 }
 
-/* class heap_allocated_region : public region.  */
+/* class heap_allocated_region : public cluster_region.  */
 
 /* Implementation of region::dump_to_pp vfunc for heap_allocated_region.  */
 
@@ -2373,7 +2209,7 @@ heap_allocated_region::make_markup_node (symbolic::markup_context &) const
   return diagnostics::markup::make_text_node ("heap_allocated_region");
 }
 
-/* class alloca_region : public region.  */
+/* class alloca_region : public cluster_region.  */
 
 /* Implementation of region::dump_to_pp vfunc for alloca_region.  */
 
@@ -2410,7 +2246,7 @@ alloca_region::make_markup_node (symbolic::markup_context &) const
   return diagnostics::markup::make_text_node ("alloca_region");
 }
 
-/* class string_region : public region.  */
+/* class string_region : public cluster_region.  */
 
 /* Implementation of region::dump_to_pp vfunc for string_region.  */
 
@@ -2525,7 +2361,10 @@ const symbolic_byte_size *
 bit_range_region::
 maybe_get_byte_size (symbolic::scalar_manager<concrete_byte_size> &byte_mgr) const
 {
-  gcc_unreachable ();
+  concrete_byte_size conc_byte_size;
+  if (!maybe_bytes_from_bits (m_bits.get_size (), &conc_byte_size))
+    return nullptr;
+  return &byte_mgr.get_concrete (conc_byte_size);
 }
 
 /* Implementation of region::get_bit_size vfunc for bit_range_region.  */
@@ -2550,10 +2389,14 @@ const region::symbolic_byte_count *
 bit_range_region::
 maybe_get_byte_offset_relative_to_parent (region_model_manager &mgr) const
 {
-  gcc_unreachable ();
+  concrete_byte_offset conc_byte_offset;
+  if (!maybe_bytes_from_bits (m_bits.get_start_offset (), &conc_byte_offset))
+    return nullptr;
+  auto &byte_mgr = mgr.get_node_manager ().get_scalars ().get_bytes ();
+  return &byte_mgr.get_concrete (conc_byte_offset);
 }
 
-/* class var_arg_region : public region.  */
+/* class var_arg_region : public cluster_region.  */
 
 void
 var_arg_region::dump_to_pp (pretty_printer *pp, bool simple) const
@@ -2608,7 +2451,7 @@ var_arg_region::get_frame_region () const
   return as_a <const frame_region *> (get_parent_region ());
 }
 
-/* class errno_region : public region.  */
+/* class errno_region : public cluster_region.  */
 
 void
 errno_region::dump_to_pp (pretty_printer *pp, bool simple) const
@@ -2644,7 +2487,7 @@ errno_region::make_markup_node (symbolic::markup_context &) const
   return diagnostics::markup::make_text_node ("errno");
 }
 
-/* class private_region : public region.  */
+/* class private_region : public cluster_region.  */
 
 void
 private_region::dump_to_pp (pretty_printer *pp, bool simple) const
@@ -2682,7 +2525,7 @@ private_region::make_markup_node (symbolic::markup_context &) const
   return diagnostics::markup::make_text_node ("private_region");
 }
 
-/* class unknown_region : public region.  */
+/* class unknown_region : public cluster_region.  */
 
 /* Implementation of region::dump_to_pp vfunc for unknown_region.  */
 

@@ -30,6 +30,13 @@ enum real_value_class {
   rvc_nan
 };
 
+enum real_round_kind {
+  rnd_even,	/* Round towards even.  */
+  rnd_zero,	/* Round towards zero.  */
+  rnd_inf,	/* Round towards +inf.  */
+  rnd_ninf	/* Round towards -inf.  */
+};
+
 #define SIGNIFICAND_BITS	(128 + HOST_BITS_PER_LONG)
 #define EXP_BITS		(32 - 6)
 #define MAX_EXP			((1 << (EXP_BITS - 1)) - 1)
@@ -276,16 +283,32 @@ extern bool real_arithmetic (REAL_VALUE_TYPE *, int, const REAL_VALUE_TYPE *,
 extern bool real_compare (int, const REAL_VALUE_TYPE *, const REAL_VALUE_TYPE *);
 
 /* Determine whether a floating-point value X is infinite.  */
-extern bool real_isinf (const REAL_VALUE_TYPE *);
+inline bool
+real_isinf (const REAL_VALUE_TYPE *r)
+{
+  return r->cl == rvc_inf;
+}
 
 /* Determine whether a floating-point value X is infinite with SIGN.  */
-extern bool real_isinf (const REAL_VALUE_TYPE *, bool sign);
+inline bool
+real_isinf (const REAL_VALUE_TYPE *r, bool sign)
+{
+  return r->cl == rvc_inf && r->sign == sign;
+}
 
 /* Determine whether a floating-point value X is a NaN.  */
-extern bool real_isnan (const REAL_VALUE_TYPE *);
+inline bool
+real_isnan (const REAL_VALUE_TYPE *r)
+{
+  return r->cl == rvc_nan;
+}
 
 /* Determine whether a floating-point value X is a signaling NaN.  */
-extern bool real_issignaling_nan (const REAL_VALUE_TYPE *);
+inline bool
+real_issignaling_nan (const REAL_VALUE_TYPE *r)
+{
+  return r->cl == rvc_nan && r->signalling;
+}
 
 /* Determine whether floating-point value R is a denormal.  This
    function is only valid for normalized values.  */
@@ -296,19 +319,42 @@ real_isdenormal (const REAL_VALUE_TYPE *r, machine_mode mode)
 }
 
 /* Determine whether a floating-point value X is finite.  */
-extern bool real_isfinite (const REAL_VALUE_TYPE *);
+inline bool
+real_isfinite (const REAL_VALUE_TYPE *r)
+{
+  return (r->cl != rvc_nan) && (r->cl != rvc_inf);
+}
 
 /* Determine whether a floating-point value X is negative.  */
-extern bool real_isneg (const REAL_VALUE_TYPE *);
+inline bool
+real_isneg (const REAL_VALUE_TYPE *r)
+{
+  return r->sign;
+}
 
 /* Determine whether a floating-point value X is minus zero.  */
-extern bool real_isnegzero (const REAL_VALUE_TYPE *);
+inline bool
+real_isnegzero (const REAL_VALUE_TYPE *r)
+{
+  return r->cl == rvc_zero && r->sign;
+}
 
 /* Determine whether a floating-point value X is plus or minus zero.  */
-extern bool real_iszero (const REAL_VALUE_TYPE *);
+inline bool
+real_iszero (const REAL_VALUE_TYPE *r)
+{
+  return r->cl == rvc_zero;
+}
 
 /* Determine whether a floating-point value X is zero with SIGN.  */
-extern bool real_iszero (const REAL_VALUE_TYPE *, bool sign);
+inline bool
+real_iszero (const REAL_VALUE_TYPE *r, bool sign)
+{
+  return r->cl == rvc_zero && r->sign == sign;
+}
+
+/* Determine whether a floating-point value X is normal.  */
+extern bool real_isnormal (const REAL_VALUE_TYPE *, format_helper);
 
 /* Test relationships between reals.  */
 extern bool real_identical (const REAL_VALUE_TYPE *, const REAL_VALUE_TYPE *);
@@ -514,6 +560,10 @@ extern bool exact_real_inverse (format_helper, REAL_VALUE_TYPE *);
    in TMODE.  */
 bool real_can_shorten_arithmetic (machine_mode, machine_mode);
 
+/* Return true if every value in mode FROM is exactly representable in
+   mode TO.  Note that TO comes first.  */
+extern bool real_exact_conversion_p (machine_mode to, machine_mode from);
+
 /* In tree.cc: wrap up a REAL_VALUE_TYPE in a tree node.  */
 extern tree build_real (tree, REAL_VALUE_TYPE);
 
@@ -559,7 +609,8 @@ extern void get_max_float (const struct real_format *, char *, size_t, bool);
 /* real related routines.  */
 extern wide_int real_to_integer (const REAL_VALUE_TYPE *, bool *, int);
 extern void real_from_integer (REAL_VALUE_TYPE *, format_helper,
-			       const wide_int_ref &, signop);
+			       const wide_int_ref &, signop,
+			       real_round_kind = rnd_even);
 #endif
 
 /* Fills r with the largest value such that 1 + r*r won't overflow.

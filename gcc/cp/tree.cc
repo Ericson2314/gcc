@@ -36,6 +36,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "attribs.h"
 #include "flags.h"
 #include "selftest.h"
+#include "target.h"
 
 static tree bot_manip (tree *, int *, void *);
 static tree bot_replace (tree *, int *, void *);
@@ -2668,7 +2669,8 @@ lookup_add (tree fns, tree lookup)
    already present there.  */
 
 tree
-lookup_maybe_add (tree fns, tree lookup, bool deduping)
+lookup_maybe_add (tree fns, tree lookup, bool deduping,
+		  bool keep_using/*=false*/)
 {
   if (deduping)
     for (tree next, probe = fns; probe; probe = next)
@@ -2686,6 +2688,22 @@ lookup_maybe_add (tree fns, tree lookup, bool deduping)
 	  LOOKUP_SEEN_P (fn) = true;
 	else
 	  {
+	    if (UNLIKELY (keep_using)
+		&& fns == probe
+		&& fn != probe
+		&& OVL_USING_P (fns)
+		&& OVL_SINGLE_P (lookup))
+	      {
+		/* For reflection-name lookups, remember
+		   if OVL_USING_P has been found after finding
+		   the corresponding single overload without
+		   OVL_USING_P.  */
+		if (TREE_CODE (lookup) != OVERLOAD)
+		  lookup = ovl_make (lookup, NULL_TREE);
+		else
+		  lookup = copy_node (lookup);
+		OVL_USING_P (lookup) = true;
+	      }
 	    /* This function was already seen.  Insert all the
 	       predecessors onto the lookup.  */
 	    for (; fns != probe; fns = OVL_CHAIN (fns))
@@ -5126,6 +5144,39 @@ type_has_unique_obj_representations (const_tree t, bool explain/*=false*/)
 	inform (loc, "%qT is a fixed-point type", t);
       return false;
 
+    case BITINT_TYPE:
+      {
+	struct bitint_info info;
+	bool ok = targetm.c.bitint_type_info (TYPE_PRECISION (t), &info);
+	gcc_assert (ok);
+	if (info.extended == bitint_ext_full)
+	  return true;
+	scalar_int_mode abi_limb_mode
+	  = as_a <scalar_int_mode> (info.abi_limb_mode);
+	if (TYPE_PRECISION (t) < GET_MODE_PRECISION (abi_limb_mode))
+	  {
+	    if (info.extended == bitint_ext_partial)
+	      return true;
+	  }
+	else if (TYPE_PRECISION (t) == GET_MODE_PRECISION (abi_limb_mode))
+	  return true;
+	else if ((((unsigned) TYPE_PRECISION (t))
+		  % GET_MODE_PRECISION (abi_limb_mode)) == 0)
+	  return true;
+	else if (info.extended == bitint_ext_partial)
+	  {
+	    scalar_int_mode limb_mode
+	      = as_a <scalar_int_mode> (info.limb_mode);
+	    if ((ROUND_UP ((unsigned) TYPE_PRECISION (t),
+			   (unsigned) GET_MODE_PRECISION (limb_mode))
+		 % GET_MODE_PRECISION (abi_limb_mode)) == 0)
+	      return true;
+	  }
+	if (explain)
+	  inform (loc, "%qT has padding bits", t);
+	return false;
+      }
+
     case OFFSET_TYPE:
       return true;
 
@@ -5402,20 +5453,27 @@ structural_type_p (tree t, bool explain)
 	explain_non_literal_class (t);
       return false;
     }
+  int structural_type_attr = -1;
   for (tree m = next_aggregate_field (TYPE_FIELDS (t)); m;
        m = next_aggregate_field (DECL_CHAIN (m)))
     {
       if (TREE_PRIVATE (m) || TREE_PROTECTED (m))
 	{
-	  if (explain)
+	  if (structural_type_attr == -1)
+	    structural_type_attr = !!lookup_attribute ("structural_type",
+						       TYPE_ATTRIBUTES (t));
+	  if (!structural_type_attr)
 	    {
-	      if (DECL_FIELD_IS_BASE (m))
-		inform (location_of (m), "base class %qT is not public",
-			TREE_TYPE (m));
-	      else
-		inform (location_of (m), "%qD is not public", m);
+	      if (explain)
+		{
+		  if (DECL_FIELD_IS_BASE (m))
+		    inform (location_of (m), "base class %qT is not public",
+			    TREE_TYPE (m));
+		  else
+		    inform (location_of (m), "%qD is not public", m);
+		}
+	      return false;
 	    }
-	  return false;
 	}
       if (DECL_MUTABLE_P (m))
 	{
@@ -5435,6 +5493,21 @@ structural_type_p (tree t, bool explain)
 	}
     }
   return true;
+}
+
+/* Handle the [[gnu::structural_type]] attribute.  */
+
+static tree
+handle_structural_type_attribute (tree *node, tree name, tree, int,
+				  bool *no_add_attrs)
+{
+  if (!CLASS_TYPE_P (*node))
+    {
+      warning (OPT_Wattributes, "%qE attribute can only be applied to "
+	       "class types", name);
+      *no_add_attrs = true;
+    }
+  return NULL_TREE;
 }
 
 /* Partially handle the C++11 [[carries_dependency]] attribute.
@@ -5654,6 +5727,8 @@ static const attribute_spec cxx_gnu_attributes[] =
     handle_gnu_no_specializations_attribute, NULL },
   { "trivial_abi", 0, 0, false, true, false, true,
     handle_gnu_trivial_abi_attribute, NULL },
+  { "structural_type", 0, 0, false, true, false, false,
+    handle_structural_type_attribute, NULL }
 };
 // clang-format on
 
@@ -6616,6 +6691,11 @@ cp_walk_subtrees (tree *tp, int *walk_subtrees_p, walk_tree_fn func,
       /* Removed from walk_type_fields in r119481.  */
       WALK_SUBTREE (TYPE_MIN_VALUE (t));
       WALK_SUBTREE (TYPE_MAX_VALUE (t));
+      break;
+
+    case BITINT_TYPE:
+      if (TYPE_PRECISION (t) == 0)
+	WALK_SUBTREE (BITINT_PREC (t));
       break;
 
     case SPLICE_SCOPE:

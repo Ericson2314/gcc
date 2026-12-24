@@ -255,6 +255,14 @@ struct GTY((for_user)) named_label_entry {
      backward jumps across vacuous initializers.  */
   vec<named_label_bck_direct_goto, va_gc> *direct_goto;
 
+  /* Locus of &&label if addressed is set or the copy of the first
+     goto label otherwise.  */
+  location_t goto_locus;
+
+  /* If ambiguous is set, this is the locus of the second LABEL_DECL with the
+     same name.  */
+  location_t other_label_locus;
+
   /* True if we've seen &&label.  Apparently we can't use TREE_ADDRESSABLE for
      this, it has a more specific meaning for LABEL_DECL.  */
   bool addressed : 1;
@@ -273,6 +281,11 @@ struct GTY((for_user)) named_label_entry {
   /* True if bad_decls chain contains any decl_jump_unsafe decls
      (rather than just decl_instrument_init_bypass_p).  */
   bool has_bad_decls : 1;
+
+  /* Marks the case where multiple labels in the same function
+     have the same name in C++29 or later.  goto or && isn't allowed on
+     those.  */
+  bool ambiguous : 1;
 };
 
 #define named_labels cp_function_chain->x_named_labels
@@ -461,7 +474,8 @@ adjust_backward_gotos (tree *tp, int *walk_subtrees, void *data)
 	{
 	  named_label_entry *ent
 	    = lookup_label_1 (DECL_NAME (LABEL_EXPR_LABEL (t)), false);
-	  if (ent->direct_goto)
+	  if (ent->direct_goto
+	      && (!ent->ambiguous || ent->label_decl == LABEL_EXPR_LABEL (t)))
 	    {
 	      *tp = alloc_stmt_list ();
 	      append_to_statement_list_force (t, tp);
@@ -487,7 +501,9 @@ adjust_backward_gotos (tree *tp, int *walk_subtrees, void *data)
 	      named_label_entry *ent
 		= lookup_label_1 (DECL_NAME (LABEL_EXPR_LABEL (tsi_stmt (i))),
 				  false);
-	      if (ent->direct_goto)
+	      if (ent->direct_goto
+		  && (!ent->ambiguous
+		      || ent->label_decl == LABEL_EXPR_LABEL (tsi_stmt (i))))
 		adjust_backward_goto (ent, i);
 	    }
 	break;
@@ -548,8 +564,15 @@ pop_labels (tree block)
   while (labels.length ())
     {
       tree label = labels.pop ();
+      tree last = label;
 
-      DECL_CHAIN (label) = BLOCK_VARS (block);
+      while (DECL_CHAIN (last))
+	{
+	  check_label_used (DECL_CHAIN (last));
+	  last = DECL_CHAIN (last);
+	}
+
+      DECL_CHAIN (last) = BLOCK_VARS (block);
       BLOCK_VARS (block) = label;
 
       check_label_used (label);
@@ -2264,6 +2287,18 @@ duplicate_decls (tree newdecl, tree olddecl, bool hiding, bool was_hidden)
 		return error_mark_node;
 	      return NULL_TREE;
 	    }
+	  else if (mod_redefinable
+		   && TREE_CODE (oldres) == VAR_DECL
+		   && TREE_CODE (newres) == VAR_DECL
+		   && !DECL_TEMPLATE_SPECIALIZATION (newdecl)
+		   && template_heads_equivalent_p (newdecl, olddecl)
+		   && undeduced_auto_decl (newdecl)
+		   && !undeduced_auto_decl (olddecl))
+	    /* A variable template imported with a deduced type is being
+	       redeclared with an as-yet undeduced placeholder type.  Keep
+	       the imported declaration, as we do for non-template
+	       variables below.  */
+	    goto return_old;
 	  return NULL_TREE;
 	}
       if (TREE_CODE (newdecl) == FUNCTION_DECL)
@@ -3265,6 +3300,8 @@ duplicate_decls (tree newdecl, tree olddecl, bool hiding, bool was_hidden)
 	     FIXME: this could be better handled by keeping both
 	     function as separate declarations.  */
 	  DECL_UNINLINABLE (newdecl) = 1;
+	  FNDECL_USED_AUTO (olddecl) = 0;
+	  DECL_SAVED_AUTO_RETURN_TYPE (newdecl) = NULL_TREE;
 	}
       else
 	{
@@ -3961,7 +3998,48 @@ tree
 lookup_label (tree id)
 {
   named_label_entry *ent = lookup_label_1 (id, false);
-  return ent ? ent->label_decl : NULL_TREE;
+  if (ent && ent->label_decl)
+    {
+      if (LABEL_DECL_IN_TEMPLATE_FOR_P (ent->label_decl))
+	{
+	  auto_diagnostic_group d;
+	  error ("reference to a label %qD inside of "
+		 "%<template for%> body", ent->label_decl);
+	  inform (DECL_SOURCE_LOCATION (ent->label_decl),
+		  "definition of the label");
+	}
+      else if (ent->ambiguous)
+	{
+	  auto_diagnostic_group d;
+	  error ("reference to an ambiguous label %qD", ent->label_decl);
+	  inform (DECL_SOURCE_LOCATION (ent->label_decl),
+		  "definition of the first label");
+	  inform (ent->other_label_locus,
+		  "definition of the second label");
+	}
+      return ent->label_decl;
+    }
+  return NULL_TREE;
+}
+
+/* Look for a label named ID in the current function and return it if it
+   exists (or has just been referenced in some forward goto or &&label),
+   otherwise return NULL.  Don't report any errors.  */
+
+tree
+maybe_lookup_label (tree id)
+{
+  auto_cond_timevar tv (TV_NAME_LOOKUP);
+
+  if (current_function_decl == NULL_TREE || !named_labels)
+    return NULL_TREE;
+
+  hashval_t hash = IDENTIFIER_HASH_VALUE (id);
+  named_label_entry **slot
+    = named_labels->find_slot_with_hash (id, hash, NO_INSERT);
+  if (slot != NULL)
+    return (*slot)->label_decl;
+  return NULL_TREE;
 }
 
 /* Remember that we've seen &&ID.  */
@@ -3970,7 +4048,11 @@ void
 mark_label_addressed (tree id)
 {
   named_label_entry *ent = lookup_label_1 (id, false);
-  ent->addressed = true;
+  if (!ent->addressed)
+    {
+      ent->addressed = true;
+      ent->goto_locus = input_location;
+    }
 }
 
 tree
@@ -4486,6 +4568,9 @@ check_goto_1 (named_label_entry *ent, tree *declp)
   tree decl = ent->label_decl;
   bool computed = declp == NULL;
 
+  if (ent->goto_locus == UNKNOWN_LOCATION)
+    ent->goto_locus = input_location;
+
   /* If the label hasn't been defined yet, defer checking.  */
   if (! DECL_INITIAL (decl))
     {
@@ -4735,8 +4820,36 @@ define_label (location_t location, tree name)
 
   if (DECL_INITIAL (decl) != NULL_TREE)
     {
-      error ("duplicate label %qD", decl);
-      return error_mark_node;
+      if (cxx_dialect <= cxx26 || C_DECLARED_LABEL_FLAG (decl))
+	{
+	  error ("duplicate label %qD", decl);
+	  return error_mark_node;
+	}
+      /* For C++29 and later, allow duplicate labels, but reject
+	 goto or && on those.  Don't allow duplicate labels when
+	 __label__ extension is used though.  */
+      if (!ent->ambiguous)
+	{
+	  if (ent->goto_locus != UNKNOWN_LOCATION
+	      && !LABEL_DECL_IN_TEMPLATE_FOR_P (decl))
+	    {
+	      auto_diagnostic_group d;
+	      error_at (ent->goto_locus,
+			"reference to an ambiguous label %qD", decl);
+	      inform (DECL_SOURCE_LOCATION (decl),
+		      "definition of the first label");
+	      inform (location, "definition of the second label");
+	    }
+	  ent->other_label_locus = location;
+	  ent->ambiguous = 1;
+	}
+      decl = build_decl (location, LABEL_DECL, name, void_type_node);
+      DECL_CONTEXT (decl) = current_function_decl;
+      SET_DECL_MODE (decl, VOIDmode);
+      DECL_INITIAL (decl) = error_mark_node;
+      DECL_CHAIN (decl) = DECL_CHAIN (ent->label_decl);
+      DECL_CHAIN (ent->label_decl) = decl;
+      return decl;
     }
   else
     {
@@ -4744,6 +4857,20 @@ define_label (location_t location, tree name)
       DECL_INITIAL (decl) = error_mark_node;
       /* Say where in the source.  */
       DECL_SOURCE_LOCATION (decl) = location;
+
+      if (in_expansion_stmt)
+	{
+	  if (ent->goto_locus != UNKNOWN_LOCATION)
+	    {
+	      auto_diagnostic_group d;
+	      error_at (ent->goto_locus,
+			"reference to a label %qD inside of "
+			"%<template for%> body", decl);
+	      inform (location,
+		      "definition of the label");
+	    }
+	  LABEL_DECL_IN_TEMPLATE_FOR_P (decl) = 1;
+	}
 
       ent->binding_level = current_binding_level;
       ent->names_in_scope = current_binding_level->names;
@@ -6028,8 +6155,6 @@ cp_make_fname_decl (location_t loc, tree id, int type_dep)
 
   SET_DECL_VALUE_EXPR (decl, init);
   DECL_HAS_VALUE_EXPR_P (decl) = 1;
-  /* For decl_constant_var_p.  */
-  DECL_INITIALIZED_BY_CONSTANT_EXPRESSION_P (decl) = 1;
 
   if (current_function_decl)
     {
@@ -7718,6 +7843,7 @@ reshape_init_array_1 (tree elt_type, tree max_index, reshape_iter *d,
       check_array_designated_initializer (d->cur, index);
       if (TREE_CODE (d->cur->value) == RAW_DATA_CST
 	  && (TREE_CODE (elt_type) == INTEGER_TYPE
+	      || TREE_CODE (elt_type) == BITINT_TYPE
 	      || is_byte_access_type (elt_type))
 	  && TYPE_PRECISION (elt_type) == CHAR_BIT
 	  && (!sized_array_p || index < max_index_cst)
@@ -8994,7 +9120,7 @@ make_rtl_for_nonlocal_decl (tree decl, tree init, const char* asmspec)
   if (DECL_FUNCTION_SCOPE_P (decl) && !TREE_STATIC (decl))
     return;
 
-  /* Don't output reflection variables.  */
+  /* Don't output immediate variables.  */
   if (consteval_only_p (decl))
     {
       /* Disable assemble_variable.  */
@@ -10102,7 +10228,6 @@ cp_finish_decl (tree decl, tree init, bool init_const_expr_p,
 	    }
 	  /* And make sure it's in the symbol table for
 	     c_parse_final_cleanups to find.  */
-	  gcc_checking_assert (!consteval_only_p (decl));
 	  varpool_node::get_create (decl);
 	}
 
@@ -14265,6 +14390,7 @@ grokdeclarator (const cp_declarator *declarator,
   bool constexpr_p = decl_spec_seq_has_spec_p (declspecs, ds_constexpr);
   bool constinit_p = decl_spec_seq_has_spec_p (declspecs, ds_constinit);
   bool consteval_p = decl_spec_seq_has_spec_p (declspecs, ds_consteval);
+  bool bitint_p = decl_spec_seq_has_spec_p (declspecs, ds_bitint);
   bool late_return_type_p = false;
   bool array_parameter_p = false;
   tree reqs = NULL_TREE;
@@ -14786,15 +14912,19 @@ grokdeclarator (const cp_declarator *declarator,
 	complain_about_incompatible_declspecs
 	  ("long", declspecs->locations[ds_long],
 	   "short", declspecs->locations[ds_short]);
-      else if (TREE_CODE (type) != INTEGER_TYPE
+      else if ((TREE_CODE (type) != INTEGER_TYPE
+		&& TREE_CODE (type) != BITINT_TYPE)
 	       || type == char8_type_node
 	       || type == char16_type_node
 	       || type == char32_type_node
 	       || ((long_p || short_p)
-		   && (explicit_char || explicit_intN)))
+		   && (explicit_char
+		       || explicit_intN
+		       || TREE_CODE (type) == BITINT_TYPE)))
 	error_at (loc, "%qs specified with %qT", key, type);
       else if (!explicit_int && !defaulted_int
-	       && !explicit_char && !explicit_intN)
+	       && !explicit_char && !explicit_intN
+	       && !bitint_p)
 	{
 	  if (typedef_decl)
 	    {
@@ -14857,6 +14987,16 @@ grokdeclarator (const cp_declarator *declarator,
 	type = short_unsigned_type_node;
       else if (type == char_type_node)
 	type = unsigned_char_type_node;
+      else if (TREE_CODE (type) == BITINT_TYPE)
+	{
+	  if (TYPE_PRECISION (type))
+	    type = c_common_unsigned_type (type);
+	  else
+	    {
+	      type = build_distinct_type_copy (type);
+	      TYPE_UNSIGNED (type) = 1;
+	    }
+	}
       else if (typedef_decl)
 	type = c_common_unsigned_type (type);
       else
@@ -15247,6 +15387,8 @@ grokdeclarator (const cp_declarator *declarator,
 
   /* Skip over build_memfn_type when a FUNCTION_DECL is an xobj memfn.  */
   bool is_xobj_member_function = false;
+  /* The outermost function-declarator.  */
+  const cp_declarator *outer_fn = nullptr;
   /* Determine the type of the entity declared by recurring on the
      declarator.  */
   for (; declarator; declarator = declarator->declarator)
@@ -15343,8 +15485,6 @@ grokdeclarator (const cp_declarator *declarator,
 
 	    /* Pick up type qualifiers which should be applied to `this'.  */
 	    memfn_quals = declarator->u.function.qualifiers;
-	    /* Pick up virt-specifiers.  */
-            virt_specifiers = declarator->u.function.virt_specifiers;
 	    /* And ref-qualifier, too */
 	    rqual = declarator->u.function.ref_qualifier;
 	    /* And tx-qualifier.  */
@@ -15441,9 +15581,28 @@ grokdeclarator (const cp_declarator *declarator,
 			"valid explicit object parameter declared here");
 	    }
 
-	    if (reqs)
-	      error_at (location_of (reqs), "requires-clause on return type");
-	    reqs = declarator->u.function.requires_clause;
+	    /* These are parsed in cp_parser_direct_declarator but in the
+	       standard are part of init-declarator et al, so we should only
+	       see them on the outermost function-declarator.  */
+	    if (!outer_fn)
+	      {
+		outer_fn = declarator;
+		reqs = declarator->u.function.requires_clause;
+		virt_specifiers = declarator->u.function.virt_specifiers;
+		contract_specifiers
+		  = declarator->u.function.contract_specifiers;
+	      }
+	    else
+	      {
+		if (tree r = declarator->u.function.requires_clause)
+		  error_at (location_of (r),
+			    "requires-clause on inner declarator");
+		if (declarator->u.function.virt_specifiers)
+		  error ("virt-specifier on inner declarator");
+		if (tree c = declarator->u.function.contract_specifiers)
+		  error_at (get_contract_end_loc (c),
+			    "contract on inner declarator");
+	      }
 
 	    /* Say it's a definition only for the CALL_EXPR
 	       closest to the identifier.  */
@@ -15822,13 +15981,6 @@ grokdeclarator (const cp_declarator *declarator,
 		else
 		  returned_attrs = attr_chainon (returned_attrs, att);
 	      }
-
-	    /* Actually apply the contract specifiers to the declaration.  */
-	    if (flag_contracts)
-	      contract_specifiers
-		= contract_specifiers_concat
-		    (contract_specifiers,
-		     declarator->u.function.contract_specifiers);
 
 	    if (attrs)
 	      /* [dcl.fct]/2:
@@ -16306,6 +16458,11 @@ grokdeclarator (const cp_declarator *declarator,
 
       if (reqs)
 	error_at (location_of (reqs), "requires-clause on typedef");
+      if (virt_specifiers)
+	error ("virt-specifier on typedef");
+      if (contract_specifiers)
+	error_at (get_contract_end_loc (contract_specifiers),
+		  "contract on typedef");
 
       if (id_declarator && declarator->u.id.qualifying_scope)
 	{
@@ -16483,6 +16640,11 @@ grokdeclarator (const cp_declarator *declarator,
 
       if (reqs)
 	error_at (location_of (reqs), "requires-clause on type-id");
+      if (virt_specifiers)
+	error ("virt-specifier on type-id");
+      if (contract_specifiers)
+	error_at (get_contract_end_loc (contract_specifiers),
+		  "contract on type-id");
 
       return type;
     }
@@ -16509,6 +16671,12 @@ grokdeclarator (const cp_declarator *declarator,
 	error_at (location_of (reqs),
 		  "requires-clause on declaration of non-function type %qT",
 		  type);
+      if (virt_specifiers)
+	error ("virt-specifier on declaration of non-function type %qT",
+	       type);
+      if (contract_specifiers)
+	error_at (get_contract_end_loc (contract_specifiers),
+		  "contract on declaration of non-function type %qT", type);
     }
 
   /* We don't check parameter types here because we can emit a better
@@ -16527,6 +16695,14 @@ grokdeclarator (const cp_declarator *declarator,
     {
       if (ctype || in_namespace)
 	error ("cannot use %<::%> in parameter declaration");
+
+      if (reqs)
+	error_at (location_of (reqs), "requires-clause on parameter");
+      if (virt_specifiers)
+	error ("virt-specifier on parameter");
+      if (contract_specifiers)
+	error_at (get_contract_end_loc (contract_specifiers),
+		  "contract on parameter");
 
       tree auto_node = type_uses_auto (type);
       if (auto_node && !(cxx_dialect >= cxx17 && template_parm_flag))
@@ -20229,8 +20405,6 @@ start_preparsed_function (tree decl1, tree attrs, int flags)
   /* If we are (erroneously) defining a function that we have already
      defined before, wipe out what we knew before.  */
   gcc_checking_assert (!DECL_PENDING_INLINE_P (decl1));
-  FNDECL_USED_AUTO (decl1) = false;
-  DECL_SAVED_AUTO_RETURN_TYPE (decl1) = NULL;
 
   if (!processing_template_decl && type_uses_auto (restype))
     {

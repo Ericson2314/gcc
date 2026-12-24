@@ -402,7 +402,7 @@ class region_model
 		  region_model_context *ctxt);
   void set_value (tree lhs, tree rhs, region_model_context *ctxt);
   void clobber_region (const region *reg);
-  void purge_region (const region *reg);
+  void purge_cluster_region (const cluster_region &cluster_reg);
   void zero_fill_region (const region *reg,
 			 region_model_context *ctxt);
 
@@ -428,7 +428,7 @@ class region_model
   mark_region_as_unknown (const region *reg,
 			  uncertainty_t *uncertainty);
   void
-  mark_region_as_conjured (const region &base_reg,
+  mark_region_as_conjured (const cluster_region &cluster_reg,
 			   const gimple &stmt,
 			   region_model_context *ctxt);
 
@@ -450,14 +450,16 @@ class region_model
 		       region_model_context *ctxt,
 		       std::unique_ptr<rejected_constraint> *out);
 
-	const region *
-	get_or_create_region_for_heap_alloc (const svalue *size_in_bytes,
-				region_model_context *ctxt,
-				bool update_state_machine = false,
-				const call_details *cd = nullptr);
+  const cluster_region *
+  get_or_create_region_for_heap_alloc (const svalue *size_in_bytes,
+				       region_model_context *ctxt,
+				       bool update_state_machine = false,
+				       const call_details *cd = nullptr);
 
-  const region *create_region_for_alloca (const svalue *size_in_bytes,
-					  region_model_context *ctxt);
+  const cluster_region *
+  create_region_for_alloca (const svalue *size_in_bytes,
+			    region_model_context *ctxt);
+
   void get_referenced_base_regions (auto_bitmap &out_ids) const;
 
   tree get_representative_tree (const svalue *sval,
@@ -525,7 +527,7 @@ class region_model
 			    unsigned HOST_WIDE_INT *out = nullptr) const;
 
   void get_regions_for_current_frame (auto_vec<const decl_region *> *out) const;
-  static void append_regions_cb (const region *base_reg,
+  static void append_regions_cb (const cluster_region &cluster_reg,
 				 struct append_regions_cb_data *data);
 
   const svalue *get_store_value (const region *reg,
@@ -536,10 +538,10 @@ class region_model
 		  region_model_context *ctxt) const;
 
   const symbolic::bit_contents &
-  get_bit_contents (const region &base_reg) const;
+  get_bit_contents (const cluster_region &cluster_reg) const;
 
   void
-  set_bit_contents_raw (const region &base_reg,
+  set_bit_contents_raw (const cluster_region &cluster_reg,
 			const symbolic::bit_contents &new_bc);
 
   const svalue *scan_for_null_terminator (const region *reg,
@@ -737,10 +739,8 @@ private:
 				      region_model_context *ctxt) const;
 
   void check_memory_range_for_taint (const symbolic::memory_range &mem_range,
-				     enum access_direction dir,
 				     region_model_context *ctxt) const;
   void check_region_for_taint (const region *reg,
-			       enum access_direction,
 			       region_model_context *ctxt) const;
 
   void check_for_writable_region (const region* dest_reg,

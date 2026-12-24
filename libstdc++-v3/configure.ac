@@ -195,6 +195,7 @@ GLIBCXX_ENABLE_EXTERN_TEMPLATE([yes])
 GLIBCXX_ENABLE_PYTHON
 GLIBCXX_ENABLE_WERROR([no])
 GLIBCXX_ENABLE_VTABLE_VERIFY([no])
+GLIBCXX_ENABLE_PBDS([yes])
 
 # Checks for operating systems support that doesn't require linking.
 GLIBCXX_CHECK_STDIO_PROTO
@@ -662,6 +663,9 @@ GLIBCXX_CHECK_DEBUGGING
 
 # For std::print
 GLIBCXX_CHECK_STDIO_LOCKING
+
+# For atomic::compare_exchange
+GLIBCXX_FORCE_ATOMIC_CMPXCHG_COMPAT
 
 # Define documentation rules conditionally.
 

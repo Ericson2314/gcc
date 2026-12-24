@@ -505,6 +505,21 @@ static rtx gen_lowpart_or_truncate (machine_mode, rtx);
 
 static const struct rtl_hooks combine_rtl_hooks = RTL_HOOKS_INITIALIZER;
 
+/* The hooks for simplifying the CC user of a comparison in simplify_set:
+   the general ones, except for combine's gen_lowpart hooks.  reg_stat
+   describes the registers at the insn being combined, which can be stale
+   at the CC user.  */
+#undef RTL_HOOKS_REG_NONZERO_REG_BITS
+#define RTL_HOOKS_REG_NONZERO_REG_BITS     reg_nonzero_bits_general
+
+#undef RTL_HOOKS_REG_NUM_SIGN_BIT_COPIES
+#define RTL_HOOKS_REG_NUM_SIGN_BIT_COPIES  reg_num_sign_bit_copies_general
+
+#undef RTL_HOOKS_REG_TRUNCATED_TO_MODE
+#define RTL_HOOKS_REG_TRUNCATED_TO_MODE    reg_truncated_to_mode_general
+
+static const struct rtl_hooks cc_user_rtl_hooks = RTL_HOOKS_INITIALIZER;
+
 
 /* Convenience wrapper for the canonicalize_comparison target hook.
    Target hooks cannot use enum rtx_code.  */
@@ -1140,7 +1155,7 @@ combine_instructions (rtx_insn *f, unsigned int nregs)
   combine_extras = 0;
   combine_successes = 0;
 
-  rtl_hooks = combine_rtl_hooks;
+  temporary_rtl_hooks hooks (combine_rtl_hooks);
 
   reg_stat.safe_grow_cleared (nregs, true);
 
@@ -1467,7 +1482,6 @@ retry:
   statistics_counter_event (cfun, "successes", combine_successes);
 
   nonzero_sign_valid = 0;
-  rtl_hooks = general_rtl_hooks;
 
   /* Make recognizer allow volatile MEMs again.  */
   init_recog ();
@@ -2514,6 +2528,21 @@ count_auto_inc (rtx, rtx, rtx, rtx, rtx, void *arg)
   return 0;
 }
 
+/* Return true if LOC is the constant term of a MEM address in X and MODE
+   is not the mode of that address.  */
+
+static bool
+address_constant_mode_mismatch_p (rtx x, rtx *loc, machine_mode mode)
+{
+  subrtx_var_iterator::array_type array;
+  FOR_EACH_SUBRTX_VAR (iter, array, x, NONCONST)
+    if (MEM_P (*iter)
+	&& GET_CODE (XEXP (*iter, 0)) == PLUS
+	&& &XEXP (XEXP (*iter, 0), 1) == loc)
+      return GET_MODE (XEXP (*iter, 0)) != mode;
+  return false;
+}
+
 /* Try to combine the insns I0, I1 and I2 into I3.
    Here I0, I1 and I2 appear earlier than I3.
    I0 and I1 can be zero; then we combine just I2 into I3, or I1 and I2 into
@@ -2913,7 +2942,7 @@ try_combine (rtx_insn *i3, rtx_insn *i2, rtx_insn *i1, rtx_insn *i0,
 	 as I2 will not cause a problem.  */
 
       i1 = gen_rtx_INSN (VOIDmode, NULL, i2, BLOCK_FOR_INSN (i2),
-			 XVECEXP (PATTERN (i2), 0, 1), INSN_LOCATION (i2),
+			 XVECEXP (PATTERN (i2), 0, 1), i2->location (),
 			 -1, NULL_RTX);
       INSN_UID (i1) = INSN_UID (i2);
 
@@ -2945,7 +2974,7 @@ try_combine (rtx_insn *i3, rtx_insn *i2, rtx_insn *i1, rtx_insn *i0,
 	 as I2 will not cause a problem.  */
 
       i1 = gen_rtx_INSN (VOIDmode, NULL, i2, BLOCK_FOR_INSN (i2),
-			 XVECEXP (PATTERN (i2), 0, 0), INSN_LOCATION (i2),
+			 XVECEXP (PATTERN (i2), 0, 0), i2->location (),
 			 -1, NULL_RTX);
       INSN_UID (i1) = INSN_UID (i2);
 
@@ -3744,6 +3773,8 @@ try_combine (rtx_insn *i3, rtx_insn *i2, rtx_insn *i1, rtx_insn *i0,
 	      || GET_MODE (*split) == VOIDmode
 	      || can_change_dest_mode (i2dest, added_sets_2,
 				       GET_MODE (*split)))
+	  && !address_constant_mode_mismatch_p (newpat, split,
+						GET_MODE (i2dest))
 	  && (next_nonnote_nondebug_insn (i2) == i3
 	      || !modified_between_p (*split, i2, i3))
 	  /* We can't overwrite I2DEST if its value is still used by
@@ -5036,11 +5067,21 @@ find_split_point (rtx *loc, rtx_insn *insn, bool set_src)
 	  /* If that didn't work, perhaps the first operand is complex and
 	     needs to be computed separately, so make a split point there.
 	     This will occur on machines that just support REG + CONST
-	     and have a constant moved through some previous computation.  */
+	     and have a constant moved through some previous computation.
+	     Otherwise split out the constant.  */
+	  machine_mode address_mode = GET_MODE (XEXP (x, 0));
 	  if (!OBJECT_P (XEXP (XEXP (x, 0), 0))
 	      && ! (GET_CODE (XEXP (XEXP (x, 0), 0)) == SUBREG
-		    && OBJECT_P (SUBREG_REG (XEXP (XEXP (x, 0), 0)))))
+		    && OBJECT_P (SUBREG_REG (XEXP (XEXP (x, 0), 0))))
+	      && memory_address_addr_space_p
+		   (GET_MODE (x),
+		    gen_rtx_PLUS (address_mode,
+				  gen_raw_REG (address_mode,
+					       LAST_VIRTUAL_REGISTER + 1),
+				  XEXP (XEXP (x, 0), 1)),
+		    MEM_ADDR_SPACE (x)))
 	    return &XEXP (XEXP (x, 0), 0);
+	  return &XEXP (XEXP (x, 0), 1);
 	}
 
       /* If we have a PLUS whose first operand is complex, try computing it
@@ -6127,9 +6168,11 @@ combine_simplify_rtx (rtx x, machine_mode op0_mode, bool in_dest, bool in_cond)
 	  && is_a <scalar_int_mode> (mode, &int_mode)
 	  && CONST_INT_P (XEXP (x, 1))
 	  && CONST_INT_P (XEXP (XEXP (x, 0), 1))
-	  && INTVAL (XEXP (x, 1)) == -INTVAL (XEXP (XEXP (x, 0), 1))
-	  && ((i = exact_log2 (UINTVAL (XEXP (XEXP (x, 0), 1)))) >= 0
-	      || (i = exact_log2 (UINTVAL (XEXP (x, 1)))) >= 0)
+	  && UINTVAL (XEXP (x, 1)) == -UINTVAL (XEXP (XEXP (x, 0), 1))
+	  && ((INTVAL (XEXP (XEXP (x, 0), 1)) > 0
+	       && (i = exact_log2 (UINTVAL (XEXP (XEXP (x, 0), 1)))) >= 0)
+	      || (INTVAL (XEXP (x, 1)) > 0
+		  && (i = exact_log2 (UINTVAL (XEXP (x, 1)))) >= 0))
 	  && HWI_COMPUTABLE_MODE_P (int_mode)
 	  && ((GET_CODE (XEXP (XEXP (x, 0), 0)) == AND
 	       && CONST_INT_P (XEXP (XEXP (XEXP (x, 0), 0), 1))
@@ -6238,6 +6281,7 @@ combine_simplify_rtx (rtx x, machine_mode op0_mode, bool in_dest, bool in_cond)
 	 its first operand is a shift.  */
       if (is_a <scalar_int_mode> (mode, &int_mode)
 	  && CONST_INT_P (XEXP (x, 1))
+	  && INTVAL (XEXP (x, 1)) > 0
 	  && (i = exact_log2 (UINTVAL (XEXP (x, 1)))) >= 0
 	  && (GET_CODE (XEXP (x, 0)) == ASHIFT
 	      || GET_CODE (XEXP (x, 0)) == LSHIFTRT
@@ -6623,11 +6667,13 @@ simplify_if_then_else (rtx x)
   /* Convert a == b ? b : a to "a".  */
   if (true_code == EQ && ! side_effects_p (cond)
       && !HONOR_NANS (mode)
+      && !HONOR_SIGNED_ZEROS (mode)
       && rtx_equal_p (XEXP (cond, 0), false_rtx)
       && rtx_equal_p (XEXP (cond, 1), true_rtx))
     return false_rtx;
   else if (true_code == NE && ! side_effects_p (cond)
 	   && !HONOR_NANS (mode)
+	   && !HONOR_SIGNED_ZEROS (mode)
 	   && rtx_equal_p (XEXP (cond, 0), true_rtx)
 	   && rtx_equal_p (XEXP (cond, 1), false_rtx))
     return true_rtx;
@@ -6921,22 +6967,35 @@ simplify_set (rtx x)
 	}
       else
 	{
+	  /* Substitute the constant into the CC user and simplify it.  Use
+	     simplify_replace_rtx, which folds an extension of the comparison
+	     while the mode of its operand is still known; a ZERO_EXTEND must
+	     not be given a CONST_INT.  Do not use subst, and do not let the
+	     simplifications ask reg_stat about registers: both describe the
+	     registers at SUBST_INSN, which can be stale at OTHER_INSN.  So use
+	     cc_user_rtl_hooks, which keep only combine's gen_lowpart hooks;
+	     those neither emit insns nor widen MEMs.  */
 	  rtx pat = PATTERN (other_insn);
-	  undobuf.other_insn = other_insn;
-	  SUBST (*cc_use, tmp);
+	  rtx new_pat;
+	  {
+	    temporary_rtl_hooks saved_hooks (cc_user_rtl_hooks);
+	    new_pat = simplify_replace_rtx (pat, *cc_use, tmp);
+	  }
 
-	  /* Attempt to simplify CC user.  */
-	  if (GET_CODE (pat) == SET)
+	  /* simplify_replace_rtx keeps a SUBREG that it cannot simplify, and
+	     with it the comparison.  Then OTHER_INSN still reads DEST, so keep
+	     X and handle the comparison as if it had not folded.  */
+	  if (!reg_referenced_p (dest, new_pat))
 	    {
-	      rtx new_rtx = simplify_rtx (SET_SRC (pat));
-	      if (new_rtx != NULL_RTX)
-		SUBST (SET_SRC (pat), new_rtx);
-	    }
+	      undobuf.other_insn = other_insn;
+	      SUBST (PATTERN (other_insn), new_pat);
 
-	  /* Convert X into a no-op move.  */
-	  SUBST (SET_DEST (x), pc_rtx);
-	  SUBST (SET_SRC (x), pc_rtx);
-	  return x;
+	      /* Convert X into a no-op move.  */
+	      SUBST (SET_DEST (x), pc_rtx);
+	      SUBST (SET_SRC (x), pc_rtx);
+	      return x;
+	    }
+	  new_code = old_code;
 	}
 
       /* Simplify our comparison, if possible.  */
@@ -8959,11 +9018,10 @@ force_int_to_mode (rtx x, scalar_int_mode mode, scalar_int_mode xmode,
       if (GET_CODE (XEXP (x, 0)) == LSHIFTRT
 	  && CONST_INT_P (XEXP (XEXP (x, 0), 1))
 	  && INTVAL (XEXP (XEXP (x, 0), 1)) >= 0
-	  && INTVAL (XEXP (XEXP (x, 0), 1)) < HOST_BITS_PER_WIDE_INT
 	  && CONST_INT_P (XEXP (x, 1))
 	  && ((INTVAL (XEXP (XEXP (x, 0), 1))
 	       + floor_log2 (INTVAL (XEXP (x, 1))))
-	      < GET_MODE_PRECISION (xmode))
+	      < MIN (GET_MODE_PRECISION (xmode), HOST_BITS_PER_WIDE_INT))
 	  && (UINTVAL (XEXP (x, 1))
 	      & ~nonzero_bits (XEXP (x, 0), xmode)) == 0)
 	{
@@ -9223,8 +9281,7 @@ force_int_to_mode (rtx x, scalar_int_mode mode, scalar_int_mode xmode,
 	  && CONST_INT_P (XEXP (XEXP (x, 0), 1))
 	  && INTVAL (XEXP (XEXP (x, 0), 1)) >= 0
 	  && (INTVAL (XEXP (XEXP (x, 0), 1)) + floor_log2 (mask)
-	      < GET_MODE_PRECISION (xmode))
-	  && INTVAL (XEXP (XEXP (x, 0), 1)) < HOST_BITS_PER_WIDE_INT)
+	      < MIN (GET_MODE_PRECISION (xmode), HOST_BITS_PER_WIDE_INT)))
 	{
 	  temp = gen_int_mode (mask << INTVAL (XEXP (XEXP (x, 0), 1)), xmode);
 	  temp = simplify_gen_binary (XOR, xmode, XEXP (XEXP (x, 0), 0), temp);
@@ -9544,9 +9601,6 @@ known_cond (rtx x, enum rtx_code cond, rtx reg, rtx val)
       && rtx_equal_p (x, reg)
       && ! FLOAT_MODE_P (GET_MODE (x))
       && ! FLOAT_MODE_P (GET_MODE (val)))
-    return val;
-
-  if (cond == UNEQ && rtx_equal_p (x, reg))
     return val;
 
   /* If X is (abs REG) and we know something about REG's relationship
@@ -10802,6 +10856,7 @@ simplify_shift_const_1 (enum rtx_code code, machine_mode result_mode,
 	     is cheaper.  But it is still better on those machines to
 	     merge two shifts into one.  */
 	  if (CONST_INT_P (XEXP (varop, 1))
+	      && INTVAL (XEXP (varop, 1)) > 0
 	      && (log2 = exact_log2 (UINTVAL (XEXP (varop, 1)))) >= 0)
 	    {
 	      rtx log2_rtx = gen_int_shift_amount (GET_MODE (varop), log2);
@@ -10814,6 +10869,7 @@ simplify_shift_const_1 (enum rtx_code code, machine_mode result_mode,
 	case UDIV:
 	  /* Similar, for when divides are cheaper.  */
 	  if (CONST_INT_P (XEXP (varop, 1))
+	      && INTVAL (XEXP (varop, 1)) > 0
 	      && (log2 = exact_log2 (UINTVAL (XEXP (varop, 1)))) >= 0)
 	    {
 	      rtx log2_rtx = gen_int_shift_amount (GET_MODE (varop), log2);
@@ -12312,16 +12368,24 @@ simplify_comparison (enum rtx_code code, rtx *pop0, rtx *pop1)
 	  HOST_WIDE_INT c0 = INTVAL (XEXP (op0, 1));
 	  HOST_WIDE_INT c1 = INTVAL (XEXP (op1, 1));
 	  bool changed = false;
+	  scalar_int_mode sub_mode;
 
+	  /* The masks must clear all bits above SUB_MODE (since the upper
+	     bits of a paradoxical SUBREG may be nonzero or undefined), and
+	     keep all possibly nonzero bits within SUB_MODE.  Requiring C0
+	     and C1 to be nonnegative ensures upper bits are also cleared
+	     when the outer mode is wider than HOST_WIDE_INT.  */
 	  if (paradoxical_subreg_p (inner_op0)
 	      && GET_CODE (inner_op1) == SUBREG
-	      && HWI_COMPUTABLE_MODE_P (GET_MODE (SUBREG_REG (inner_op0)))
-	      && (GET_MODE (SUBREG_REG (inner_op0))
-		  == GET_MODE (SUBREG_REG (inner_op1)))
-	      && ((~c0) & nonzero_bits (SUBREG_REG (inner_op0),
-					GET_MODE (SUBREG_REG (inner_op0)))) == 0
-	      && ((~c1) & nonzero_bits (SUBREG_REG (inner_op1),
-					GET_MODE (SUBREG_REG (inner_op1)))) == 0)
+	      && is_a <scalar_int_mode> (GET_MODE (SUBREG_REG (inner_op0)),
+					 &sub_mode)
+	      && HWI_COMPUTABLE_MODE_P (sub_mode)
+	      && GET_MODE (SUBREG_REG (inner_op1)) == sub_mode
+	      && c0 >= 0 && c1 >= 0
+	      && (unsigned HOST_WIDE_INT) c0 <= GET_MODE_MASK (sub_mode)
+	      && (unsigned HOST_WIDE_INT) c1 <= GET_MODE_MASK (sub_mode)
+	      && ((~c0) & nonzero_bits (SUBREG_REG (inner_op0), sub_mode)) == 0
+	      && ((~c1) & nonzero_bits (SUBREG_REG (inner_op1), sub_mode)) == 0)
 	    {
 	      op0 = SUBREG_REG (inner_op0);
 	      op1 = SUBREG_REG (inner_op1);
@@ -13290,14 +13354,14 @@ count_rtxs (rtx x)
 	   || GET_RTX_CLASS (GET_CODE (x1)) == RTX_COMM_ARITH)
 	  && (x0 == XEXP (x1, 0) || x0 == XEXP (x1, 1)))
 	return 2 + 2 * count_rtxs (x0)
-	       + count_rtxs (x == XEXP (x1, 0)
+	       + count_rtxs (x0 == XEXP (x1, 0)
 			     ? XEXP (x1, 1) : XEXP (x1, 0));
 
       if ((GET_RTX_CLASS (GET_CODE (x0)) == RTX_BIN_ARITH
 	   || GET_RTX_CLASS (GET_CODE (x0)) == RTX_COMM_ARITH)
 	  && (x1 == XEXP (x0, 0) || x1 == XEXP (x0, 1)))
 	return 2 + 2 * count_rtxs (x1)
-	       + count_rtxs (x == XEXP (x0, 0)
+	       + count_rtxs (x1 == XEXP (x0, 0)
 			     ? XEXP (x0, 1) : XEXP (x0, 0));
     }
 

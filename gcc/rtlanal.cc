@@ -442,18 +442,7 @@ get_initial_register_offset (int from, int to)
 	    }
 	}
 
-  /* If the requested register combination was not found,
-     try a different more simple combination.  */
-  if (from == ARG_POINTER_REGNUM)
-    return get_initial_register_offset (HARD_FRAME_POINTER_REGNUM, to);
-  else if (to == ARG_POINTER_REGNUM)
-    return get_initial_register_offset (from, HARD_FRAME_POINTER_REGNUM);
-  else if (from == HARD_FRAME_POINTER_REGNUM)
-    return get_initial_register_offset (FRAME_POINTER_REGNUM, to);
-  else if (to == HARD_FRAME_POINTER_REGNUM)
-    return get_initial_register_offset (from, FRAME_POINTER_REGNUM);
-  else
-    return 0;
+  return 0;
 }
 
 /* Return true if the use of X+OFFSET as an address in a MEM with SIZE
@@ -1268,8 +1257,12 @@ reg_set_p (const_rtx reg, const_rtx uncast_insn)
 		  || find_reg_fusage (insn, CLOBBER, reg)))))
     return true;
 
-  /* There are no REG_INC notes for SP autoinc.  */
-  if (reg == stack_pointer_rtx && INSN_P (insn))
+  /* There are no REG_INC notes for SP autoinc.  REG is not always
+     stack_pointer_rtx, for example when it is not in Pmode or when
+     it is a register variable.  */
+  if (REG_P (reg)
+      && REGNO (reg) == STACK_POINTER_REGNUM
+      && INSN_P (insn))
     {
       subrtx_var_iterator::array_type array;
       FOR_EACH_SUBRTX_VAR (iter, array, PATTERN (insn), NONCONST)
@@ -1574,10 +1567,17 @@ single_set_2 (const rtx_insn *insn, const_rtx pat)
 		  return false;
 		if (df_note)
 		  return !!find_reg_note (insn, REG_UNUSED, dest);
-		return (REG_P (dest)
-			&& !HARD_REGISTER_P (dest)
-			&& REGNO (dest) < df->regs_inited
-			&& DF_REG_USE_COUNT (REGNO (dest)) == 0);
+		if (!REG_P (dest)
+		    || HARD_REGISTER_P (dest)
+		    || REGNO (dest) >= df->regs_inited)
+		  return false;
+		/* Uses in debug insns do not make the SET live.  */
+		for (df_ref use = DF_REG_USE_CHAIN (REGNO (dest)); use;
+		     use = DF_REF_NEXT_REG (use))
+		  if (DF_REF_IS_ARTIFICIAL (use)
+		      || !DEBUG_INSN_P (DF_REF_INSN (use)))
+		    return false;
+		return true;
 	      };
 	      if (!set_verified)
 		{

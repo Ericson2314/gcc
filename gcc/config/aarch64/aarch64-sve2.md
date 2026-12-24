@@ -744,6 +744,32 @@
   [(set_attr "sve_type" "sve_pred_cnt_scalar")]
 )
 
+;; For example: firstp x0, ptrue, p1.d.
+(define_expand "index_first_active_<mode>"
+  [(set (match_operand:DI 0 "register_operand")
+	(unspec:DI [(match_operand:PRED_ALL 1 "register_operand")]
+		   UNSPEC_FIRSTP))]
+  "TARGET_SVE2p2_OR_SME2p2"
+{
+  rtx ptrue = aarch64_ptrue_reg (<MODE>mode);
+  emit_insn (gen_aarch64_pred_firstp (<MODE>mode, operands[0], ptrue,
+				      operands[1]));
+  DONE;
+})
+
+;; For example: firstp x0, p1, p2.d.
+(define_expand "cond_index_first_active_<mode>"
+  [(set (match_operand:DI 0 "register_operand")
+	(unspec:DI [(match_operand:PRED_ALL 1 "register_operand")
+		    (match_operand:PRED_ALL 2 "register_operand")]
+		   UNSPEC_FIRSTP))]
+  "TARGET_SVE2p2_OR_SME2p2"
+{
+  emit_insn (gen_aarch64_pred_firstp (<MODE>mode, operands[0], operands[1],
+				      operands[2]));
+  DONE;
+})
+
 ;; Count the number of set bits in a predicate.  Operand 3 is true if
 ;; operand 1 is known to be all-true.
 (define_insn "@aarch64_pred_lastp<mode>"
@@ -3527,18 +3553,19 @@
 ;; remainder.  Because of this, expand early.
 (define_expand "cml<fcmac1><conj_op><mode>4"
   [(set (match_operand:SVE_FULL_I 0 "register_operand")
-	(plus:SVE_FULL_I (match_operand:SVE_FULL_I 1 "register_operand")
+	(plus:SVE_FULL_I
 	  (unspec:SVE_FULL_I
-	    [(match_operand:SVE_FULL_I 2 "register_operand")
-	     (match_operand:SVE_FULL_I 3 "register_operand")]
-	    SVE2_INT_CMLA_OP)))]
+	    [(match_operand:SVE_FULL_I 1 "register_operand")
+	     (match_operand:SVE_FULL_I 2 "register_operand")]
+	    SVE2_INT_CMLA_OP)
+	  (match_operand:SVE_FULL_I 3 "register_operand")))]
   "TARGET_SVE2"
 {
   rtx tmp = gen_reg_rtx (<MODE>mode);
-  emit_insn (gen_aarch64_sve_cmla<sve_rot1><mode> (tmp, operands[1],
-						   operands[3], operands[2]));
+  emit_insn (gen_aarch64_sve_cmla<sve_rot1><mode> (tmp, operands[3],
+						   operands[2], operands[1]));
   emit_insn (gen_aarch64_sve_cmla<sve_rot2><mode> (operands[0], tmp,
-						   operands[3], operands[2]));
+						   operands[2], operands[1]));
   DONE;
 })
 
@@ -4595,15 +4622,38 @@
 ;; - BGRP
 ;; -------------------------------------------------------------------------
 
+;; The scalar modes are used by the bitcompress and bitexpand optabs below.
+;; They operate on the first element of the SVE registers that hold the
+;; scalar operands.  The other elements are not used.
 (define_insn "@aarch64_sve_<sve_int_op><mode>"
-  [(set (match_operand:SVE_FULL_I 0 "register_operand" "=w")
-	(unspec:SVE_FULL_I
-	  [(match_operand:SVE_FULL_I 1 "register_operand" "w")
-	   (match_operand:SVE_FULL_I 2 "register_operand" "w")]
+  [(set (match_operand:SVE_FULL_I_SCALAR 0 "register_operand" "=w")
+	(unspec:SVE_FULL_I_SCALAR
+	  [(match_operand:SVE_FULL_I_SCALAR 1 "register_operand" "w")
+	   (match_operand:SVE_FULL_I_SCALAR 2 "register_operand" "w")]
 	  SVE2_INT_BITPERM))]
   "TARGET_SVE_BITPERM"
-  "<sve_int_op>\t%0.<Vetype>, %1.<Vetype>, %2.<Vetype>"
+  "<sve_int_op>\t%Z0.<Vetype>, %Z1.<Vetype>, %Z2.<Vetype>"
   [(set_attr "sve_type" "sve_int_bit_perm")]
+)
+
+;; Scalar bit compression and expansion, for __builtin_bitcompressg and
+;; __builtin_bitexpandg.
+(define_expand "bitcompress<mode>3"
+  [(set (match_operand:GPI 0 "register_operand")
+	(unspec:GPI
+	  [(match_operand:GPI 1 "register_operand")
+	   (match_operand:GPI 2 "register_operand")]
+	  UNSPEC_BEXT))]
+  "TARGET_SVE_BITPERM"
+)
+
+(define_expand "bitexpand<mode>3"
+  [(set (match_operand:GPI 0 "register_operand")
+	(unspec:GPI
+	  [(match_operand:GPI 1 "register_operand")
+	   (match_operand:GPI 2 "register_operand")]
+	  UNSPEC_BDEP))]
+  "TARGET_SVE_BITPERM"
 )
 
 ;; =========================================================================
@@ -4868,7 +4918,7 @@
 ;; Includes:
 ;; - LUTI2
 ;; - LUTI4
-;; - LUTI6
+;; - LUTI6 (SVE2p3)
 ;; -------------------------------------------------------------------------
 
 (define_insn "@aarch64_sve_luti6<mode>"
@@ -4887,7 +4937,7 @@
   [(set_attr "sve_type" "sve_int_general")]
 )
 
-(define_insn "@aarch64_sve_luti<LUTI_BITS><mode>"
+(define_insn "@aarch64_sve_luti<LUTI_BITS>_lane<mode>"
   [(set (match_operand:SVE_FULL_BH 0 "register_operand" "=w")
 	(unspec:SVE_FULL_BH
 	 [(match_operand:SVE_FULL_BH 1 "register_operand" "w")
@@ -4900,16 +4950,27 @@
   [(set_attr "sve_type" "sve_int_general")]
 )
 
-(define_insn "@aarch64_sve_luti<LUTI_BITS><mode>"
+(define_insn "@aarch64_sve_luti<SVE_LUTI_BITS>_lane<mode>"
   [(set (match_operand:<VSINGLE> 0 "register_operand" "=w")
 	(unspec:<VSINGLE>
 	 [(match_operand:SVE_FULL_Hx2 1 "register_operand" "w")
 	  (match_operand:VNx16QI 2 "register_operand" "w")
 	  (match_operand:DI 3 "const_int_operand")
-	  (const_int LUTI_BITS)]
+	  (const_int SVE_LUTI_BITS)]
 	  UNSPEC_SVE_LUTI))]
-  "TARGET_LUT && TARGET_SVE2_OR_SME2"
-  "luti<LUTI_BITS>\t%0.<Vetype>, %1, %2[%3]"
+  ""
+  "luti<SVE_LUTI_BITS>\t%0.<Vetype>, %1, %2[%3]"
+  [(set_attr "sve_type" "sve_int_general")]
+)
+
+(define_insn "@aarch64_sve_luti6<mode>"
+  [(set (match_operand:<VSINGLE> 0 "register_operand" "=w")
+	(unspec:<VSINGLE>
+	 [(match_operand:SVE_FULL_BIx2 1 "register_operand" "w")
+	  (match_operand:VNx16QI 2 "register_operand" "w")]
+	  UNSPEC_SVE_LUTI))]
+  "TARGET_SVE2p3 && TARGET_NON_STREAMING"
+  "luti6\t%0.<Vetype>, %1, %2"
   [(set_attr "sve_type" "sve_int_general")]
 )
 

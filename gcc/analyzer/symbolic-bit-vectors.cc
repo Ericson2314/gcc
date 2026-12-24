@@ -146,7 +146,6 @@ public:
   : m_sm (sm),
     m_hexdump_opts (hexdump_opts),
     m_num_columns (1),
-    m_x_bit_range (0),
     m_x_binary (-1),
     m_x_hex (-1),
     m_x_ascii (-1)
@@ -333,7 +332,6 @@ private:
 
   const hexdump_options &m_hexdump_opts;
   int m_num_columns;
-  int m_x_bit_range;
   int m_x_binary;
   int m_x_hex;
   int m_x_ascii;
@@ -667,6 +665,14 @@ bit_vector::derived_from_initial_value_p () const
       {
 	auto &from_sval = static_cast <const bit_vector_from_svalue &> (*this);
 	return from_sval.get_svalue ().derived_from_initial_value_p ();
+      }
+
+    case bit_vector::kind::from_ubc:
+      {
+	/* Baseline contents are the initial contents of a region.  */
+	auto &from_ubc = static_cast <const bit_vector_from_ubc &> (*this);
+	return (from_ubc.get_bit_contents ().dyn_cast_baseline_bit_contents ()
+		!= nullptr);
       }
     }
 }
@@ -1577,7 +1583,7 @@ bool
 bit_vector_from_svalue::
 maybe_print_for_user (pretty_printer *pp,
 		      const region_model &model,
-		      const symbolic::node *outer_node) const
+		      const symbolic::node *) const
 {
   return m_sval.maybe_print_for_user (pp, model, nullptr);
 }
@@ -1976,7 +1982,7 @@ bit_vector_manager::get_tristate_bits (const symbolic_bit_size &num_bits,
     return *(iter->second);
   auto bv_up = std::make_unique<symbolic::tristate_bit_vector> (*this, k);
   auto &result = *bv_up.get ();
-  m_tristate_map.insert ({k, std::move (bv_up)});
+  m_tristate_map.emplace (k, std::move (bv_up));
   return result;
 }
 
@@ -2174,7 +2180,7 @@ get_concat_bits (std::vector<const bit_vector *> bvs)
 
   auto bv_up = std::make_unique<symbolic::concat_bit_vector> (*this, k);
   auto &result = *bv_up.get ();
-  m_concat_map.insert ({k, std::move (bv_up)});
+  m_concat_map.emplace (k, std::move (bv_up));
   return result;
 }
 
@@ -2198,7 +2204,7 @@ bit_vector_manager::get_conjured_bits (const gimple *stmt,
     }
   auto bv_up = std::make_unique<symbolic::conjured_bit_vector> (*this, k);
   auto &result = *bv_up.get ();
-  m_conjured_map.insert ({k, std::move (bv_up)});
+  m_conjured_map.emplace (k, std::move (bv_up));
   return result;
 }
 
@@ -2362,7 +2368,7 @@ const bit_vector &
 bit_vector_manager::
 make_baseline_bit_vector (baseline_key k)
 {
-  gcc_assert (k.m_base_reg->can_have_initial_svalue_p ());
+  gcc_assert (k.m_cluster_reg->can_have_initial_svalue_p ());
 
   auto &rmm = m_node_mgr.get_svalue_manager ();
   const svalue *sval = nullptr;
@@ -2372,11 +2378,11 @@ make_baseline_bit_vector (baseline_key k)
       gcc_unreachable ();
 
     case baseline_state::main:
-      sval = k.m_base_reg->get_initial_value_at_main (&rmm);
+      sval = k.m_cluster_reg->get_initial_value_at_main (&rmm);
       break;
 
     case baseline_state::after_main:
-      sval = rmm.get_or_create_initial_value (k.m_base_reg);
+      sval = rmm.get_or_create_initial_value (k.m_cluster_reg);
       break;
     }
 
@@ -2386,10 +2392,10 @@ make_baseline_bit_vector (baseline_key k)
 
 const bit_vector &
 bit_vector_manager::
-get_baseline_bit_vector (const region &base_reg,
+get_baseline_bit_vector (const cluster_region &cluster_reg,
 			 baseline_state bs)
 {
-  baseline_key k {&base_reg, bs};
+  baseline_key k {&cluster_reg, bs};
   auto iter = m_baseline_map.find (k);
   if (iter != m_baseline_map.end ())
     return iter->second;
@@ -2433,7 +2439,7 @@ get_cropped_bits (const bit_vector &inner_bv,
     return *(iter->second);
   auto bv_up = std::make_unique<cropped_bit_vector> (*this, k);
   auto &result = *bv_up.get ();
-  m_cropped_map.insert ({k, std::move (bv_up)});
+  m_cropped_map.emplace (k, std::move (bv_up));
   return result;
 }
 
@@ -2489,7 +2495,7 @@ get_repeated_bits (const bit_vector &inner_bv,
     return *(iter->second);
   auto bv_up = std::make_unique<repeated_bit_vector> (*this, k);
   auto &result = *bv_up.get ();
-  m_repeated_map.insert ({k, std::move (bv_up)});
+  m_repeated_map.emplace (k, std::move (bv_up));
   return result;
 }
 
@@ -2624,7 +2630,7 @@ bit_vector_manager::get_bit_vector_from_svalue (const svalue &sval)
     return *(iter->second);
   auto bv_up = std::make_unique<symbolic::bit_vector_from_svalue> (*this, k);
   auto &result = *bv_up.get ();
-  m_svalue_to_bv_map.insert ({k, std::move (bv_up)});
+  m_svalue_to_bv_map.emplace (k, std::move (bv_up));
   return result;
 }
 
@@ -2656,7 +2662,7 @@ bit_vector_manager::get_poisoned_bits (const symbolic_bit_size &num_bits,
 
   auto bv_up = std::make_unique<poisoned_bit_vector> (*this, k);
   auto &result = *bv_up.get ();
-  m_poisoned_map.insert ({k, std::move (bv_up)});
+  m_poisoned_map.emplace (k, std::move (bv_up));
   return result;
 }
 

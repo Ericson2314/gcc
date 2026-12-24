@@ -5427,7 +5427,7 @@ generic_expr_could_trap_p (tree expr)
    the same UID; 'if (a && b && c) { if (d || e) ... } ...' should yield the
    { a: 1, b: 1, c: 1, d: 2, e: 2 } when gimplification is done.  This is used
    for condition coverage.  */
-static void
+void
 gimple_associate_condition_with_expr (struct function *fn, gcond *stmt,
 				      unsigned uid)
 {
@@ -7957,6 +7957,18 @@ gimplify_asm_expr (tree *expr_p, gimple_seq *pre_p, gimple_seq *post_p)
 	  is_inout = false;
 	}
 
+      if (constraint != oconstraints[i])
+	{
+	  /* The constraint has been canonicalized, e.g., "r=" into "=r" or
+	     "+r" into "=r" in case of an in/out operand.  Use the canonical
+	     form from now on since otherwise we warn about
+	     "output constraint '=' for operand ... is not at the beginning"
+	     multiple times.  */
+	  TREE_PURPOSE (link) = unshare_expr (TREE_PURPOSE (link));
+	  TREE_VALUE (TREE_PURPOSE (link))
+	    = build_string (constraint_len, constraint);
+	}
+
       /* If we can't make copies, we can only accept memory.
 	 Similarly for VLAs.  */
       tree outtype = TREE_TYPE (TREE_VALUE (link));
@@ -8033,12 +8045,7 @@ gimplify_asm_expr (tree *expr_p, gimple_seq *pre_p, gimple_seq *post_p)
 	  tree input;
 	  /* Buffer big enough to format a 32-bit UINT_MAX into.  */
 	  char buf[11];
-
-	  /* Turn the in/out constraint into an output constraint.  */
 	  char *p = xstrdup (constraint);
-	  p[0] = '=';
-	  TREE_PURPOSE (link) = unshare_expr (TREE_PURPOSE (link));
-	  TREE_VALUE (TREE_PURPOSE (link)) = build_string (constraint_len, p);
 
 	  /* And add a matching input constraint.  */
 	  if (allows_reg)
@@ -9288,10 +9295,7 @@ omp_notice_variable (struct gimplify_omp_ctx *ctx, tree decl, bool in_code)
 		    gdmk = GDMK_SCALAR_TARGET;
 		  else if (lang_hooks.decls.omp_scalar_p (decl, false))
 		    gdmk = GDMK_SCALAR;
-		  else if (TREE_CODE (TREE_TYPE (decl)) == POINTER_TYPE
-			   || (TREE_CODE (TREE_TYPE (decl)) == REFERENCE_TYPE
-			       && (TREE_CODE (TREE_TYPE (TREE_TYPE (decl)))
-				   == POINTER_TYPE)))
+		  else if (lang_hooks.decls.omp_pointer_p (decl))
 		    gdmk = GDMK_POINTER;
 		  else
 		    gdmk = GDMK_AGGREGATE;

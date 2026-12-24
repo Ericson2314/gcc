@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -5338,9 +5338,10 @@ package body Sem_Attr is
 
                   --  Transform the attribute and enclosing indexed component
 
-                  Set_Expressions (N, Expressions (Context));
-                  Rewrite   (Context, N);
                   Set_Etype (Context, P_Type);
+                  Set_Expressions (N, Expressions (Context));
+                  Set_Etype (N, P_Type);
+                  Rewrite (Context, N);
 
                   Attr := Context;
                end if;

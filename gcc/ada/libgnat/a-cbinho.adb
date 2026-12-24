@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 2011-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 2011-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -430,9 +430,10 @@ package body Ada.Containers.Bounded_Indefinite_Holders is
       --  Polarity of this Boolean determined by streaming-related
       --  implementation requirements of RM A.18.32.
 
-      Boolean'Write (Stream, Container.Element = null);
+      Boolean'Output (Stream, Container.Element = null);
+
       if Container.Element /= null then
-         Element_Type'Write (Stream, Container.Element.all);
+         Element_Type'Output (Stream, Container.Element.all);
       end if;
    end Write;
 

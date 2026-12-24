@@ -2101,6 +2101,32 @@
    (set_attr "mode" "SF")
    (set_attr "cnv_mode"	"I2S")])
 
+;; Convert unsigned integers (SI/DI) to double.
+
+(define_expand "floatunssidf2"
+  [(set (match_operand:DF 0 "register_operand")
+    (unsigned_float:DF (match_operand:SI 1 "register_operand")))]
+  "TARGET_64BIT && TARGET_DOUBLE_FLOAT"
+{
+  rtx tmp = gen_reg_rtx (DImode);
+  emit_insn (gen_zero_extendsidi2 (tmp, operands[1]));
+  emit_insn (gen_floatdidf2 (operands[0], tmp));
+  DONE;
+})
+
+(define_expand "floatunsdidf2"
+  [(set (match_operand:DF 0 "register_operand")
+    (unsigned_float:DF (match_operand:DI 1 "register_operand")))]
+  "ISA_HAS_LSX"
+{
+  rtx vec_op1 = gen_reg_rtx (V2DImode);
+  emit_insn (gen_lsx_vreplgr2vr_d (vec_op1, operands[1]));
+  rtx vec_op0 = gen_reg_rtx (V2DFmode);
+  emit_insn (gen_floatunsv2div2df2 (vec_op0, vec_op1));
+  emit_move_insn (operands[0], lowpart_subreg (DFmode, vec_op0, V2DFmode));
+  DONE;
+})
+
 ;; Convert a floating-point value to an unsigned integer.
 
 (define_expand "fixuns_truncdfsi2"
@@ -2376,8 +2402,8 @@
 })
 
 (define_insn_and_split "*movdi_64bit"
-  [(set (match_operand:DI 0 "nonimmediate_operand" "=r,r,r,w,*f,*f,*r,*m")
-	(match_operand:DI 1 "move_operand" "r,Yd,w,rJ,*r*J,*m,*f,*f"))]
+  [(set (match_operand:DI 0 "nonimmediate_operand" "=r,r,r,w,*f,f,*r,*m")
+	(match_operand:DI 1 "move_operand" "r,Yd,w,rJ,*r*J,m,*f,*f"))]
   "TARGET_64BIT
    && (register_operand (operands[0], DImode)
        || reg_or_0_operand (operands[1], DImode))"
@@ -2814,7 +2840,8 @@
 			   (match_operand:ANYF 3 "reg_or_0_operand")])))]
   "TARGET_COND_MOVE_FLOAT"
 {
-  if (!FLOAT_MODE_P (GET_MODE (XEXP (operands[1], 0))))
+  if (!INTEGRAL_MODE_P (GET_MODE (XEXP (operands[1], 0)))
+      && !FLOAT_MODE_P (GET_MODE (XEXP (operands[1], 0))))
     FAIL;
 
   loongarch_expand_conditional_move (operands);
@@ -3448,6 +3475,49 @@
   [(set_attr "type" "arith")
    (set_attr "mode" "SI")])
 
+(define_insn "*ashlsi3_zero_extend"
+  [(set (match_operand:DI 0 "register_operand" "=r")
+    (zero_extend:DI
+     (ashift:SI
+       (match_operand:SI 1 "register_operand" "r")
+       (match_operand 2 "const_immalsl_operand" ""))))]
+  "TARGET_64BIT"
+  "alsl.wu\t%0,%1,$r0,%2"
+  [(set_attr "type" "arith")
+   (set_attr "mode" "SI")])
+
+(define_split
+  [(set (match_operand:DI 0 "register_operand")
+    (and:DI
+      (ashift:DI (match_operand:DI 1 "register_operand")
+				(match_operand 2 "const_immalsl_operand"))
+      (match_operand 3 "const_int_operand")))]
+  "TARGET_64BIT
+   && UINTVAL (operands[3])
+	  == ((GET_MODE_MASK (SImode) << INTVAL (operands[2]))
+		  & GET_MODE_MASK (SImode))"
+  [(set (match_dup 0)
+    (zero_extend:DI (ashift:SI (match_dup 1) (match_dup 2))))]
+{
+   operands[1] = gen_lowpart (SImode, operands[1]);
+})
+
+(define_peephole2
+  [(set (match_operand:SI 0 "register_operand")
+    (zero_extend:SI
+      (match_operand:SHORT 1 "memory_operand")))
+   (set (match_operand:DI 2 "register_operand")
+     (and:DI (match_operand:DI 3 "register_operand")
+       (match_operand 4 "const_int_operand")))]
+  "TARGET_64BIT
+   && REGNO (operands[0]) == REGNO (operands[3])
+   && (peep2_reg_dead_p (2, operands[0])
+       || REGNO (operands[0]) == REGNO (operands[2]))
+   && (GET_MODE (operands[1]) == HImode
+       ? hi_mask_operand (operands[4], VOIDmode)
+       : qi_mask_operand (operands[4], VOIDmode))"
+  [(set (match_dup 2) (zero_extend:DI (match_dup 1)))])
+
 ;; The generic code prefers "(reg << shamt) [&|^] (mask << shamt)"
 ;; instead of "(reg [&|^] mask) << shamt" but we want the latter if
 ;; we don't need to load mask into an register, and either:
@@ -4033,6 +4103,11 @@
   [(any_return)]
   ""
 {
+  /* Naked functions must provide their own return sequence, so make
+     the compiler-generated return emit no assembly.  */
+  if (cfun->machine->naked_p)
+    return "";
+
   operands[0] = gen_rtx_REG (Pmode, RETURN_ADDR_REGNUM);
   return "jr\t%0";
 }
@@ -4928,7 +5003,8 @@
     else
       {
 	expand_reversed_crc_table_based (operands[0], operands[1],
-					 msg, operands[3], <MODE>mode);
+					 msg, operands[3],
+					 GET_MODE_BITSIZE (<MODE>mode));
       }
     DONE;
   })

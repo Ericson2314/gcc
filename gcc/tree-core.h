@@ -131,6 +131,10 @@ class irange;
 #define EAF_NO_DIRECT_READ	(1 << 8)
 #define EAF_NO_INDIRECT_READ	(1 << 9)
 
+/* Nonzero if direct stores through the argument only store NULL or pointers
+   derived from *arg via pointer adjustments.  */
+#define EAF_POINTER_ADJUST	(1 << 10)
+
 /* Call return flags.  */
 /* Mask for the argument number that is returned.  Lower two bits of
    the return flags, encodes argument slots zero to three.  */
@@ -2027,7 +2031,10 @@ struct GTY(()) tree_decl_common {
   /* In FIELD_DECL, this is DECL_NOT_FLEXARRAY.  */
   unsigned int decl_not_flexarray : 1;
 
-  /* 5 bits unused.  */
+  /* In FIELD_DECL, this is DECL_FIELD_IS_BASE.  */
+  unsigned int decl_field_is_base : 1;
+
+  /* 4 bits unused.  */
 
   /* UID for points-to sets, stable over copying from inlining.  */
   unsigned int pt_uid;

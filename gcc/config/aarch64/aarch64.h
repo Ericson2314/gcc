@@ -272,6 +272,9 @@ constexpr auto AARCH64_FL_DEFAULT_ISA_MODE ATTRIBUTE_UNUSED
 /* Atomic instructions that can be enabled through the +lse extension.  */
 #define TARGET_LSE AARCH64_HAVE_ISA (LSE)
 
+/* Atomic instructions that can be enabled through the +lscp extension.  */
+#define TARGET_LSCP AARCH64_HAVE_ISA (LSCP)
+
 /* ARMv8.2-A FP16 support that can be enabled through the +fp16 extension.  */
 #define TARGET_FP_F16INST AARCH64_HAVE_ISA (F16)
 #define TARGET_SIMD_F16INST (TARGET_SIMD && TARGET_FP_F16INST)
@@ -1261,6 +1264,10 @@ typedef struct GTY (()) machine_function
      still exists and still fulfils its original purpose. the same register
      can be reused by other code.  */
   rtx_insn *advsimd_zero_insn;
+
+  /* Like advsimd_zero_insn, but for a predicate with a fixed number of
+     leading true bytes.  */
+  rtx_insn *advsimd_ptrue_insn;
 
   /* During SEH output, this is non-null.  */
   struct seh_frame_state * GTY ((skip (""))) seh;

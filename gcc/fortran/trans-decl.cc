@@ -129,6 +129,9 @@ tree gfor_fndecl_system_clock8;
 tree gfor_fndecl_ieee_procedure_entry;
 tree gfor_fndecl_ieee_procedure_exit;
 
+/* OpenMP runtime routine used by the DO CONCURRENT lowering.  */
+tree gfor_fndecl_omp_target_is_present;
+
 /* Coarray run-time library function decls.  */
 tree gfor_fndecl_caf_init;
 tree gfor_fndecl_caf_finalize;
@@ -1026,18 +1029,31 @@ gfc_get_module_backend_decl (gfc_symbol *sym)
 }
 
 
-/* Create an array index type variable with function scope.  */
+/* Add DECL, a variable for the bounds or size of an array type, to the
+   parent function if NEST, to the BLOCK construct being translated if
+   LOCAL, else to the current function.  */
+
+static void
+add_array_info_decl (tree decl, int nest, bool local)
+{
+  if (nest)
+    gfc_add_decl_to_parent_function (decl);
+  else if (local)
+    add_decl_as_local (decl);
+  else
+    gfc_add_decl_to_function (decl);
+}
+
+
+/* Create an array index type variable, placed as by add_array_info_decl.  */
 
 static tree
-create_index_var (const char * pfx, int nest)
+create_index_var (const char * pfx, int nest, bool local)
 {
   tree decl;
 
   decl = gfc_create_var_np (gfc_array_index_type, pfx);
-  if (nest)
-    gfc_add_decl_to_parent_function (decl);
-  else
-    gfc_add_decl_to_function (decl);
+  add_array_info_decl (decl, nest, local);
   return decl;
 }
 
@@ -1067,8 +1083,15 @@ gfc_build_qualified_array (tree decl, gfc_symbol * sym)
 
   gcc_assert (GFC_ARRAY_TYPE_P (type));
   procns = gfc_find_proc_namespace (sym->ns);
+  /* An FL_LABEL proc_name marks a DO CONCURRENT LOCAL copy, which
+     belongs to the current function.  */
   nest = (procns->proc_name->backend_decl != current_function_decl)
+	 && procns->proc_name->attr.flavor != FL_LABEL
 	 && !sym->attr.contained;
+  /* The bounds of a BLOCK entity are local to the BLOCK, like its decl, so
+     that each thread of an OpenMP region running the BLOCK has its own.  */
+  bool local = (sym->ns->proc_name
+		&& sym->ns->proc_name->attr.flavor == FL_LABEL);
 
   /* A dummy coarray already has its hidden token argument.  */
   if (array_attr->codimension && flag_coarray == GFC_FCOARRAY_LIB
@@ -1132,7 +1155,8 @@ gfc_build_qualified_array (tree decl, gfc_symbol * sym)
     {
       if (GFC_TYPE_ARRAY_LBOUND (type, dim) == NULL_TREE)
 	{
-	  GFC_TYPE_ARRAY_LBOUND (type, dim) = create_index_var ("lbound", nest);
+	  GFC_TYPE_ARRAY_LBOUND (type, dim)
+	    = create_index_var ("lbound", nest, local);
 	  suppress_warning (GFC_TYPE_ARRAY_LBOUND (type, dim));
 	}
       /* Don't try to use the unknown bound for assumed shape arrays.  */
@@ -1140,13 +1164,15 @@ gfc_build_qualified_array (tree decl, gfc_symbol * sym)
 	  && (as->type != AS_ASSUMED_SIZE
 	      || dim < GFC_TYPE_ARRAY_RANK (type) - 1))
 	{
-	  GFC_TYPE_ARRAY_UBOUND (type, dim) = create_index_var ("ubound", nest);
+	  GFC_TYPE_ARRAY_UBOUND (type, dim)
+	    = create_index_var ("ubound", nest, local);
 	  suppress_warning (GFC_TYPE_ARRAY_UBOUND (type, dim));
 	}
 
       if (GFC_TYPE_ARRAY_STRIDE (type, dim) == NULL_TREE)
 	{
-	  GFC_TYPE_ARRAY_STRIDE (type, dim) = create_index_var ("stride", nest);
+	  GFC_TYPE_ARRAY_STRIDE (type, dim)
+	    = create_index_var ("stride", nest, local);
 	  suppress_warning (GFC_TYPE_ARRAY_STRIDE (type, dim));
 	}
     }
@@ -1155,14 +1181,16 @@ gfc_build_qualified_array (tree decl, gfc_symbol * sym)
     {
       if (GFC_TYPE_ARRAY_LBOUND (type, dim) == NULL_TREE)
 	{
-	  GFC_TYPE_ARRAY_LBOUND (type, dim) = create_index_var ("lbound", nest);
+	  GFC_TYPE_ARRAY_LBOUND (type, dim)
+	    = create_index_var ("lbound", nest, local);
 	  suppress_warning (GFC_TYPE_ARRAY_LBOUND (type, dim));
 	}
       /* Don't try to use the unknown ubound for the last coarray dimension.  */
       if (GFC_TYPE_ARRAY_UBOUND (type, dim) == NULL_TREE
           && dim < GFC_TYPE_ARRAY_RANK (type) + GFC_TYPE_ARRAY_CORANK (type) - 1)
 	{
-	  GFC_TYPE_ARRAY_UBOUND (type, dim) = create_index_var ("ubound", nest);
+	  GFC_TYPE_ARRAY_UBOUND (type, dim)
+	    = create_index_var ("ubound", nest, local);
 	  suppress_warning (GFC_TYPE_ARRAY_UBOUND (type, dim));
 	}
     }
@@ -1172,16 +1200,13 @@ gfc_build_qualified_array (tree decl, gfc_symbol * sym)
 							"offset");
       suppress_warning (GFC_TYPE_ARRAY_OFFSET (type));
 
-      if (nest)
-	gfc_add_decl_to_parent_function (GFC_TYPE_ARRAY_OFFSET (type));
-      else
-	gfc_add_decl_to_function (GFC_TYPE_ARRAY_OFFSET (type));
+      add_array_info_decl (GFC_TYPE_ARRAY_OFFSET (type), nest, local);
     }
 
   if (GFC_TYPE_ARRAY_SIZE (type) == NULL_TREE && as->rank != 0
       && as->type != AS_ASSUMED_SIZE)
     {
-      GFC_TYPE_ARRAY_SIZE (type) = create_index_var ("size", nest);
+      GFC_TYPE_ARRAY_SIZE (type) = create_index_var ("size", nest, local);
       suppress_warning (GFC_TYPE_ARRAY_SIZE (type));
     }
 
@@ -1423,7 +1448,8 @@ gfc_build_dummy_array_decl (gfc_symbol * sym, tree dummy)
       else if (gfc_is_span_addressed_dummy (sym))
 	{
 	  GFC_DECL_PTR_ARRAY_P (decl) = 1;
-	  GFC_DECL_SPAN (decl) = create_index_var ("span", in_parent_function);
+	  GFC_DECL_SPAN (decl) = create_index_var ("span", in_parent_function,
+						    false);
 	}
     }
 
@@ -1697,6 +1723,38 @@ add_attributes_to_decl (tree *decl_p, const gfc_symbol *sym)
 
 
 static void build_function_decl (gfc_symbol * sym, bool global);
+
+
+/* True if SYM is a variable of PDT type, or of a type with PDT components,
+   whose static storage is initialized once rather than on each entry to
+   its scope.  */
+
+/* True if every type parameter value in PARAMS is a constant expression.  A
+   value that depends on a dummy argument or other run-time quantity is only
+   known on entry to the procedure.  */
+
+static bool
+pdt_params_constant_p (gfc_actual_arglist *params)
+{
+  for (gfc_actual_arglist *a = params; a; a = a->next)
+    if (a->expr && !gfc_is_constant_expr (a->expr))
+      return false;
+  return true;
+}
+
+
+static bool
+pdt_static_once_p (gfc_symbol *sym)
+{
+  return ((IS_PDT (sym)
+	   || (sym->ts.type == BT_DERIVED && sym->ts.u.derived->attr.pdt_comp))
+	  && sym->attr.flavor == FL_VARIABLE
+	  && !sym->attr.dummy && !sym->attr.pointer && !sym->attr.result
+	  && !sym->attr.use_assoc && sym->ns->proc_name
+	  && (sym->ns->proc_name->attr.flavor == FL_MODULE
+	      || (sym->attr.save != SAVE_NONE
+		  && pdt_params_constant_p (sym->param_list))));
+}
 
 
 /* Return the decl for a gfc_symbol, create it if it doesn't already
@@ -2086,7 +2144,8 @@ gfc_get_symbol_decl (gfc_symbol * sym)
      of their associated target.  */
   if (sym->ts.type == BT_CHARACTER
       && TREE_CODE (length) != INTEGER_CST
-      && TREE_CODE (sym->ts.u.cl->backend_decl) != INDIRECT_REF)
+      && TREE_CODE (sym->ts.u.cl->backend_decl) != INDIRECT_REF
+      && !(DECL_P (length) && DECL_CONTEXT (length)))
     {
       length = fold_convert (gfc_charlen_type_node, length);
       gfc_finish_var_decl (length, sym);
@@ -2157,7 +2216,10 @@ gfc_get_symbol_decl (gfc_symbol * sym)
 	  || intrinsic_array_parameter)
       && (flag_coarray != GFC_FCOARRAY_LIB
 	  || !sym->attr.codimension || sym->attr.allocatable)
-      && !(IS_PDT (sym) || IS_CLASS_PDT (sym)))
+      /* PDT storage that depends on LEN parameters is set up at run time.  */
+      && !((IS_PDT (sym) || IS_CLASS_PDT (sym))
+	   && (!pdt_static_once_p (sym)
+	       || gfc_pdt_len_component (sym->ts.u.derived))))
     {
       /* Add static initializer. For procedures, it is only needed if
 	 SAVE is specified otherwise they need to be reinitialized
@@ -2877,6 +2939,8 @@ create_function_arglist (gfc_symbol * sym)
       DECL_ARG_TYPE (parm) = TREE_VALUE (typelist);
       TREE_READONLY (parm) = 1;
       DECL_ARTIFICIAL (parm) = 1;
+      /* OpenMP maps an artificial decl 'to' unless it is the result.  */
+      GFC_DECL_RESULT (parm) = 1;
       gfc_finish_decl (parm);
 
       arglist = chainon (arglist, parm);
@@ -3580,7 +3644,12 @@ gfc_get_fake_result_decl (gfc_symbol * sym, int parent_flag)
       else
 	length = sym->ts.u.cl->backend_decl;
       if (VAR_P (length) && DECL_CONTEXT (length) == NULL_TREE)
-	gfc_add_decl_to_function (length);
+	{
+	  if (parent_flag)
+	    gfc_add_decl_to_parent_function (length);
+	  else
+	    gfc_add_decl_to_function (length);
+	}
     }
 
   if (gfc_return_by_reference (sym))
@@ -3593,7 +3662,16 @@ gfc_get_fake_result_decl (gfc_symbol * sym, int parent_flag)
 
       TREE_USED (decl) = 1;
       if (sym->as)
-	decl = gfc_build_dummy_array_decl (sym, decl);
+	{
+	  /* attr.contained keeps the bounds of a module function's result
+	     in the function; from its contained procedures, that function
+	     is the parent.  */
+	  unsigned contained = sym->attr.contained;
+	  if (parent_flag)
+	    sym->attr.contained = 0;
+	  decl = gfc_build_dummy_array_decl (sym, decl);
+	  sym->attr.contained = contained;
+	}
     }
   else
     {
@@ -4302,6 +4380,11 @@ gfc_build_builtin_function_decls (void)
   DECL_PURE_P (gfor_fndecl_associated) = 1;
   TREE_NOTHROW (gfor_fndecl_associated) = 1;
 
+  if (flag_openmp)
+    gfor_fndecl_omp_target_is_present = gfc_build_library_function_decl (
+	get_identifier ("omp_target_is_present"), integer_type_node, 2,
+	const_ptr_type_node, integer_type_node);
+
   /* Coarray library calls.  */
   if (flag_coarray == GFC_FCOARRAY_LIB)
     {
@@ -4634,7 +4717,7 @@ gfc_trans_assign_aux_var (gfc_symbol * sym, gfc_wrapped_block * block)
 }
 
 static void
-gfc_trans_vla_one_sizepos (tree *tp, stmtblock_t *body)
+gfc_trans_vla_one_sizepos (tree *tp, stmtblock_t *body, bool local)
 {
   tree t = *tp, var, val;
 
@@ -4656,7 +4739,10 @@ gfc_trans_vla_one_sizepos (tree *tp, stmtblock_t *body)
     val = t;
 
   var = gfc_create_var_np (TREE_TYPE (t), NULL);
-  gfc_add_decl_to_function (var);
+  if (local)
+    pushdecl (var);
+  else
+    gfc_add_decl_to_function (var);
   gfc_add_modify (body, var, unshare_expr (val));
   if (TREE_CODE (t) == SAVE_EXPR)
     TREE_OPERAND (t, 0) = var;
@@ -4664,7 +4750,7 @@ gfc_trans_vla_one_sizepos (tree *tp, stmtblock_t *body)
 }
 
 static void
-gfc_trans_vla_type_sizes_1 (tree type, stmtblock_t *body)
+gfc_trans_vla_type_sizes_1 (tree type, stmtblock_t *body, bool local)
 {
   tree t;
 
@@ -4675,8 +4761,8 @@ gfc_trans_vla_type_sizes_1 (tree type, stmtblock_t *body)
 
   if (TREE_CODE (type) == INTEGER_TYPE)
     {
-      gfc_trans_vla_one_sizepos (&TYPE_MIN_VALUE (type), body);
-      gfc_trans_vla_one_sizepos (&TYPE_MAX_VALUE (type), body);
+      gfc_trans_vla_one_sizepos (&TYPE_MIN_VALUE (type), body, local);
+      gfc_trans_vla_one_sizepos (&TYPE_MAX_VALUE (type), body, local);
 
       for (t = TYPE_NEXT_VARIANT (type); t; t = TYPE_NEXT_VARIANT (t))
 	{
@@ -4686,10 +4772,10 @@ gfc_trans_vla_type_sizes_1 (tree type, stmtblock_t *body)
     }
   else if (TREE_CODE (type) == ARRAY_TYPE)
     {
-      gfc_trans_vla_type_sizes_1 (TREE_TYPE (type), body);
-      gfc_trans_vla_type_sizes_1 (TYPE_DOMAIN (type), body);
-      gfc_trans_vla_one_sizepos (&TYPE_SIZE (type), body);
-      gfc_trans_vla_one_sizepos (&TYPE_SIZE_UNIT (type), body);
+      gfc_trans_vla_type_sizes_1 (TREE_TYPE (type), body, local);
+      gfc_trans_vla_type_sizes_1 (TYPE_DOMAIN (type), body, local);
+      gfc_trans_vla_one_sizepos (&TYPE_SIZE (type), body, local);
+      gfc_trans_vla_one_sizepos (&TYPE_SIZE_UNIT (type), body, local);
 
       for (t = TYPE_NEXT_VARIANT (type); t; t = TYPE_NEXT_VARIANT (t))
 	{
@@ -4713,6 +4799,10 @@ void
 gfc_trans_vla_type_sizes (gfc_symbol *sym, stmtblock_t *body)
 {
   tree type = TREE_TYPE (sym->backend_decl);
+  /* The sizes of a BLOCK entity go to the BLOCK, which is the current
+     binding level when its variables are set up.  */
+  bool local = (sym->ns->proc_name
+		&& sym->ns->proc_name->attr.flavor == FL_LABEL);
 
   if (TREE_CODE (type) == FUNCTION_TYPE
       && (sym->attr.function || sym->attr.result || sym->attr.entry))
@@ -4733,10 +4823,10 @@ gfc_trans_vla_type_sizes (gfc_symbol *sym, stmtblock_t *body)
       while (POINTER_TYPE_P (etype))
 	etype = TREE_TYPE (etype);
 
-      gfc_trans_vla_type_sizes_1 (etype, body);
+      gfc_trans_vla_type_sizes_1 (etype, body, local);
     }
 
-  gfc_trans_vla_type_sizes_1 (type, body);
+  gfc_trans_vla_type_sizes_1 (type, body, local);
 }
 
 
@@ -4773,6 +4863,21 @@ gfc_init_default_dt (gfc_symbol * sym, stmtblock_t * block, bool dealloc,
 }
 
 
+/* True if SYM has an explicit initializer, rather than a default generated
+   from the components.  An explicit initializer is either an array
+   constructor, which has no symtree, or an expression with the symtree of a
+   type, which is not the artificial symbol of a generated default.  */
+
+static bool
+pdt_explicit_init_p (gfc_symbol *sym)
+{
+  return (sym->value
+	  && (sym->value->expr_type == EXPR_ARRAY
+	      || (sym->value->symtree && sym->value->symtree->n.sym
+		  && !sym->value->symtree->n.sym->attr.artificial)));
+}
+
+
 /* Initialize a PDT, either when the symbol has a value or when all the
    components have an initializer.  */
 static tree
@@ -4782,9 +4887,7 @@ gfc_init_default_pdt (gfc_symbol *sym, bool dealloc)
   tree tmp;
   gfc_component *c;
 
-  if (sym->value && sym->value->symtree
-      && sym->value->symtree->n.sym
-      && !sym->value->symtree->n.sym->attr.artificial)
+  if (pdt_explicit_init_p (sym))
     {
       tmp = gfc_trans_assignment (gfc_lval_expr_from_sym (sym),
 				  sym->value, false, false, true);
@@ -4798,7 +4901,8 @@ gfc_init_default_pdt (gfc_symbol *sym, bool dealloc)
      there are no LEN components.  */
   c = sym->ts.u.derived->components;
   for (; c; c = c->next)
-    if (c->attr.pdt_len || !c->initializer)
+    if (c->attr.pdt_len || !c->initializer
+	|| (IS_PDT (c) && c->ts.u.derived->attr.alloc_comp))
       return NULL_TREE;
 
   gfc_init_block (&block);
@@ -5188,11 +5292,15 @@ gfc_trans_deferred_vars (gfc_symbol * proc_sym, gfc_wrapped_block * block)
 	  is_pdt_type = true;
 	  gfc_init_block (&tmpblock);
 
-	  if (!sym->attr.dummy && !sym->attr.pointer)
+	  /* Static storage is set up once, by its static initializer and
+	     generate_pdt_init.  */
+	  if (pdt_static_once_p (sym))
+	    ;
+	  else if (!sym->attr.dummy && !sym->attr.pointer)
 	    {
 	      tmp = gfc_init_default_pdt (sym, true);
 	      if (!sym->attr.allocatable && tmp == NULL_TREE
-		  && sym->param_list)
+		  && (sym->param_list || sym->ts.u.derived->attr.pdt_comp))
 		{
 		  tmp = gfc_allocate_pdt_comp (sym->ts.u.derived,
 					       sym->backend_decl,
@@ -5274,14 +5382,12 @@ gfc_trans_deferred_vars (gfc_symbol * proc_sym, gfc_wrapped_block * block)
 		}
 	    }
 	}
-      else if (IS_CLASS_PDT (sym) && !CLASS_DATA (sym)->attr.pointer)
+      else if (IS_CLASS_PDT (sym) && !CLASS_DATA (sym)->attr.class_pointer)
 	{
 	  gfc_component *data = CLASS_DATA (sym);
 	  is_pdt_type = true;
 	  gfc_init_block (&tmpblock);
-	  if (!(sym->attr.dummy
-		|| CLASS_DATA (sym)->attr.pointer
-		|| CLASS_DATA (sym)->attr.allocatable))
+	  if (!sym->attr.dummy && !CLASS_DATA (sym)->attr.allocatable)
 	    {
 	      tmp = gfc_class_data_get (sym->backend_decl);
 	      tmp = gfc_allocate_pdt_comp (data->ts.u.derived, tmp,
@@ -5322,7 +5428,11 @@ gfc_trans_deferred_vars (gfc_symbol * proc_sym, gfc_wrapped_block * block)
 		 treatment in gfc_trans_allocate.  */
 	      if (all_explicit)
 		{
-		  tmp = gfc_class_data_get (sym->backend_decl);
+		  tmp = sym->backend_decl;
+		  if (DECL_LANG_SPECIFIC (tmp))
+		    tmp = GFC_DECL_SAVED_DESCRIPTOR (tmp);
+
+		  tmp = gfc_class_data_get (tmp);
 		  tmp = gfc_check_pdt_dummy (declared, tmp,
 					     class_data->as ?
 						      class_data->as->rank : 0,
@@ -5661,6 +5771,11 @@ gfc_trans_deferred_vars (gfc_symbol * proc_sym, gfc_wrapped_block * block)
 	gfc_fatal_error ("Deferred type parameter not yet supported");
       else if (alloc_comp_or_fini)
 	gfc_trans_deferred_array (sym, block);
+      else if (sym->ts.type == BT_CHARACTER && sym->attr.dummy
+	       && sym->attr.function)
+	{
+	  /* A dummy function's result length is evaluated at each call.  */
+	}
       else if (sym->ts.type == BT_CHARACTER)
 	{
 	  loc = input_location;
@@ -6444,11 +6559,12 @@ create_caf_accessor_register (stmtblock_t *block)
     block, build_call_expr (gfor_fndecl_caf_register_accessors_finish, 0));
 }
 
-/* Generate constructor function to initialize static, nonallocatable
-   coarrays.  */
+/* Generate a static constructor function named after NAME whose body is
+   the statements FILL adds to BLOCK for namespace NS.  */
 
 static void
-generate_coarray_init (gfc_namespace *ns)
+generate_static_ctor (gfc_namespace *ns, const char *name, stmtblock_t *block,
+		      void (*fill) (gfc_namespace *))
 {
   tree fndecl, tmp, decl, save_fn_decl;
 
@@ -6457,7 +6573,7 @@ generate_coarray_init (gfc_namespace *ns)
 
   tmp = build_function_type_list (void_type_node, NULL_TREE);
   fndecl = build_decl (input_location, FUNCTION_DECL,
-		       create_tmp_var_name ("_caf_init"), tmp);
+		       create_tmp_var_name (name), tmp);
 
   DECL_STATIC_CONSTRUCTOR (fndecl) = 1;
   SET_DECL_INIT_PRIORITY (fndecl, DEFAULT_INIT_PRIORITY);
@@ -6477,13 +6593,10 @@ generate_coarray_init (gfc_namespace *ns)
   allocate_struct_function (fndecl, false);
 
   pushlevel ();
-  gfc_init_block (&caf_init_block);
+  gfc_init_block (block);
+  fill (ns);
 
-  create_caf_accessor_register (&caf_init_block);
-
-  gfc_traverse_ns (ns, generate_coarray_sym_init);
-
-  DECL_SAVED_TREE (fndecl) = gfc_finish_block (&caf_init_block);
+  DECL_SAVED_TREE (fndecl) = gfc_finish_block (block);
   decl = getdecls ();
 
   poplevel (1, 1);
@@ -6504,6 +6617,104 @@ generate_coarray_init (gfc_namespace *ns)
 
   pop_function_context ();
   current_function_decl = save_fn_decl;
+}
+
+
+static void
+fill_coarray_init (gfc_namespace *ns)
+{
+  create_caf_accessor_register (&caf_init_block);
+  gfc_traverse_ns (ns, generate_coarray_sym_init);
+}
+
+
+/* Generate constructor function to initialize static, nonallocatable
+   coarrays.  */
+
+static void
+generate_coarray_init (gfc_namespace *ns)
+{
+  generate_static_ctor (ns, "_caf_init", &caf_init_block, fill_coarray_init);
+}
+
+
+/* True if DERIVED has a LEN parameter as a component.  Such a type needs its
+   LEN values set for each variable, even when it has no LEN-dependent array
+   or string storage.  */
+
+static bool
+pdt_has_len_param (gfc_symbol *derived)
+{
+  for (gfc_component *c = derived->components; c; c = c->next)
+    if (c->attr.pdt_len)
+      return true;
+  return false;
+}
+
+
+/* True if SYM is static PDT storage whose LEN-dependent components must be
+   allocated once, at program start, or whose LEN values must be set.  */
+
+static bool
+pdt_static_len_storage_p (gfc_symbol *sym)
+{
+  return (pdt_static_once_p (sym) && !sym->attr.allocatable
+	  && !sym->attr.artificial && sym->backend_decl
+	  && (sym->param_list || !IS_PDT (sym))
+	  && (gfc_pdt_len_component (sym->ts.u.derived)
+	      || pdt_has_len_param (sym->ts.u.derived)));
+}
+
+
+/* Statements of the PDT static constructor; written by generate_pdt_sym_init
+   while generate_pdt_init builds it.  */
+static stmtblock_t pdt_init_block;
+static bool has_pdt_len_storage;
+
+static void
+check_pdt_sym_init (gfc_symbol *sym)
+{
+  if (pdt_static_len_storage_p (sym))
+    has_pdt_len_storage = true;
+}
+
+static void
+generate_pdt_sym_init (gfc_symbol *sym)
+{
+  if (!pdt_static_len_storage_p (sym))
+    return;
+
+  TREE_USED (sym->backend_decl) = 1;
+  /* A PDT variable has no static initializer; a variable of a type with PDT
+     components has one, so only its LEN storage is missing.  An explicit
+     initializer of such a variable is assigned, since its PDT components are
+     not in the static initializer.  */
+  tree tmp = NULL_TREE;
+  if (IS_PDT (sym) || pdt_explicit_init_p (sym))
+    tmp = gfc_init_default_pdt (sym, true);
+  if (tmp == NULL_TREE)
+    tmp = gfc_allocate_pdt_comp (sym->ts.u.derived, sym->backend_decl,
+				 sym->as ? sym->as->rank : 0, sym->param_list);
+  gfc_add_expr_to_block (&pdt_init_block, tmp);
+}
+
+static void
+fill_pdt_init (gfc_namespace *ns)
+{
+  gfc_traverse_ns (ns, generate_pdt_sym_init);
+}
+
+
+/* Generate a constructor function to allocate the LEN-dependent storage of
+   static PDT variables in NS.  */
+
+static void
+generate_pdt_init (gfc_namespace *ns)
+{
+  has_pdt_len_storage = false;
+  gfc_traverse_ns (ns, check_pdt_sym_init);
+  if (has_pdt_len_storage)
+    generate_static_ctor (ns, "_pdt_init", &pdt_init_block, fill_pdt_init);
 }
 
 
@@ -6557,6 +6768,7 @@ gfc_generate_module_vars (gfc_namespace * ns)
 
   if (flag_coarray == GFC_FCOARRAY_LIB && has_coarray_vars_or_accessors)
     generate_coarray_init (ns);
+  generate_pdt_init (ns);
 
   /* For OpenMP, ensure that declare variant in INTERFACE is is processed
      especially as some late diagnostic is only done on tree level.  */
@@ -7338,7 +7550,7 @@ static gfc_omp_clauses *module_oacc_clauses;
 
 
 static void
-add_clause (gfc_symbol *sym, gfc_omp_map_op map_op)
+add_clause (gfc_symbol *sym, gfc_omp_map_op map_op, bool force_p)
 {
   gfc_omp_namelist *n;
 
@@ -7346,6 +7558,7 @@ add_clause (gfc_symbol *sym, gfc_omp_map_op map_op)
   n->sym = sym;
   n->where = sym->declared_at;
   n->u.map.op = map_op;
+  n->u.map.force = force_p;
 
   if (!module_oacc_clauses)
     module_oacc_clauses = gfc_get_omp_clauses ();
@@ -7363,12 +7576,19 @@ find_module_oacc_declare_clauses (gfc_symbol *sym)
   if (sym->attr.use_assoc)
     {
       gfc_omp_map_op map_op;
+      bool force_p = false;
 
       if (sym->attr.oacc_declare_create)
-	map_op = OMP_MAP_FORCE_ALLOC;
+	{
+	  map_op = OMP_MAP_ALLOC;
+	  force_p = true;
+	}
 
       if (sym->attr.oacc_declare_copyin)
-	map_op = OMP_MAP_FORCE_TO;
+	{
+	  map_op = OMP_MAP_TO;
+	  force_p = true;
+	}
 
       if (sym->attr.oacc_declare_deviceptr)
 	map_op = OMP_MAP_FORCE_DEVICEPTR;
@@ -7382,7 +7602,7 @@ find_module_oacc_declare_clauses (gfc_symbol *sym)
 	  || sym->attr.oacc_declare_device_resident)
 	{
 	  sym->attr.referenced = 1;
-	  add_clause (sym, map_op);
+	  add_clause (sym, map_op, force_p);
 	}
     }
 }
@@ -7451,7 +7671,8 @@ finish_oacc_declare (gfc_namespace *ns, gfc_symbol *sym, bool block)
       switch (n->u.map.op)
 	{
 	  case OMP_MAP_DEVICE_RESIDENT:
-	    n->u.map.op = OMP_MAP_FORCE_ALLOC;
+	    n->u.map.op = OMP_MAP_ALLOC;
+	    n->u.map.force = true;
 	    break;
 
 	  default:
@@ -8429,6 +8650,7 @@ gfc_generate_function_code (gfc_namespace * ns)
 
   if (flag_coarray == GFC_FCOARRAY_LIB && has_coarray_vars_or_accessors)
     generate_coarray_init (ns);
+  generate_pdt_init (ns);
 
   /* Keep the parent fake result declaration in module functions
      or external procedures.  */
@@ -8841,6 +9063,7 @@ gfc_process_block_locals (gfc_namespace* ns)
 
   if (flag_coarray == GFC_FCOARRAY_LIB && has_coarray_vars_or_accessors)
     generate_coarray_init (ns);
+  generate_pdt_init (ns);
   gfc_stop_saved_local_decls ();
 }
 

@@ -87,7 +87,7 @@ along with GCC; see the file COPYING3.  If not see
 
 #define TARGET_ASM_FILE_END file_end_indicate_exec_stack
 
-#ifdef TARGET_LIBC_PROVIDES_SSP
+#if DEFAULT_LIBC_PROVIDES_SSP
 #define TARGET_THREAD_SSP_OFFSET 0x28
 #endif
 

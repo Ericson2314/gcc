@@ -676,12 +676,14 @@ th_memidx_classify_address_index (struct riscv_address_info *info, rtx x,
 	   && GET_MODE (XEXP (offset, 0)) == DImode
 	   && REG_P (XEXP (XEXP (offset, 0), 0))
 	   && GET_MODE (XEXP (XEXP (offset, 0), 0)) == SImode
-	   && CONST_INT_P (XEXP (offset, 1)))
+	   && CONST_INT_P (XEXP (offset, 1))
+	   && pow2p_hwi (INTVAL (XEXP (offset, 1)))
+	   && IN_RANGE (exact_log2 (INTVAL (XEXP (offset, 1))), 1, 3))
     {
       type = (GET_CODE (XEXP (offset, 0)) == SIGN_EXTEND)
 	     ? ADDRESS_REG_REG : ADDRESS_REG_UREG;
-      shift = exact_log2 (INTVAL (offset));
-      offset = XEXP (XEXP (x, 0), 0);
+      shift = exact_log2 (INTVAL (XEXP (offset, 1)));
+      offset = XEXP (XEXP (offset, 0), 0);
     }
   /* (ashift:X (reg:X) (const_int shift)) */
   else if (GET_CODE (offset) == ASHIFT
@@ -840,6 +842,16 @@ th_memidx_output_index (rtx dest, rtx src, machine_mode mode, bool load)
 static const char *
 th_fmemidx_output_index (rtx dest, rtx src, machine_mode mode, bool load)
 {
+  /* Integer-mode values can also reside in FPRs.  */
+  machine_mode fmode = mode;
+  if (mode == SImode)
+    fmode = SFmode;
+  else if (mode == DImode)
+    fmode = DFmode;
+
+  if (!TARGET_XTHEADFMEMIDX || !is_fmemidx_mode (fmode))
+    return NULL;
+
   struct riscv_address_info info;
   char format[24];
   rtx output_operands[2];
@@ -920,15 +932,14 @@ th_output_move (rtx dest, rtx src)
 
   if (dest_code == REG && src_code == MEM)
     {
-      if (GET_MODE_CLASS (mode) == MODE_INT
-	  || (GET_MODE_CLASS (mode) == MODE_FLOAT && GP_REG_P (REGNO (dest))))
+      if (GP_REG_P (REGNO (dest)))
 	{
 	  if ((insn = th_memidx_output_index (dest, src, mode, true)))
 	    return insn;
 	  if ((insn = th_memidx_output_modify (dest, src, mode, true)))
 	    return insn;
 	}
-      else if (GET_MODE_CLASS (mode) == MODE_FLOAT && HARDFP_REG_P (REGNO (dest)))
+      else if (HARDFP_REG_P (REGNO (dest)))
 	{
 	  if ((insn = th_fmemidx_output_index (dest, src, mode, true)))
 	    return insn;
@@ -936,16 +947,14 @@ th_output_move (rtx dest, rtx src)
     }
   else if (dest_code == MEM && (src_code == REG || src == CONST0_RTX (mode)))
     {
-      if (GET_MODE_CLASS (mode) == MODE_INT
-	  || src == CONST0_RTX (mode)
-	  || (GET_MODE_CLASS (mode) == MODE_FLOAT && GP_REG_P (REGNO (src))))
+      if (src == CONST0_RTX (mode) || GP_REG_P (REGNO (src)))
 	{
 	  if ((insn = th_memidx_output_index (dest, src, mode, false)))
 	    return insn;
 	  if ((insn = th_memidx_output_modify (dest, src, mode, false)))
 	    return insn;
 	}
-      else if (GET_MODE_CLASS (mode) == MODE_FLOAT && HARDFP_REG_P (REGNO (src)))
+      else if (HARDFP_REG_P (REGNO (src)))
 	{
 	  if ((insn = th_fmemidx_output_index (dest, src, mode, false)))
 	    return insn;

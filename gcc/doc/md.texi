@@ -3406,6 +3406,9 @@ A signed integer constant that can be used with the paddis instruction.
 @item eV
 A signed integer constant that paddis and paddi instructions generate.
 
+@item eZ
+The floating point constant -0.0.
+
 @ifset INTERNALS
 @item G
 A floating point constant that can be loaded into a register with one
@@ -4485,10 +4488,9 @@ The filter function will then be called with the current regno and mode
 of the operand the constraint refers to, as well as ref_regno and ref_mode
 of the operand @var{opno} the filter depends on additionally.
 
-Note that either of the regnos can be INVALID_REGNUM to indicate that the
-register allocator hasn't yet allocated a hard reg.  For certain kinds
-of filters it is still possible to reject regnos, even if the ref_regno is
-unknown.
+Note that ref_regno can be INVALID_REGNUM to indicate that the register
+allocator hasn't yet allocated a hard reg.  For certain kinds of filters
+it is still possible to reject regnos, even if the ref_regno is unknown.
 
 As such dependent filters are dynamic and cannot be precomputed, it is
 advisable to use them very sparingly.  Register allocation is a very
@@ -5391,10 +5393,12 @@ op0 = (narrow) (((wide) op1 + (wide) op2 + 1) >> 1);
 @mdindex bswap@var{m}2
 @item @samp{bswap@var{m}2}
 Reverse the order of bytes of operand 1 and store the result in operand 0.
+For vector modes, this is an elementwise byteswap.
 
 @mdindex bitreverse@var{m}2
 @item @samp{bitreverse@var{m}2}
 Reverse the order of bits of operand 1 and store the result in operand 0.
+For vector modes, this is an elementwise bitreserse.
 
 @mdindex clmul@var{m}3
 @item @samp{clmul@var{m}3}
@@ -5436,6 +5440,54 @@ expand the three argument form of @code{__builtin_clmulg}.
 Neither @samp{clmul@var{m}3} nor @samp{clmul_widen@var{m}3} has to
 handle all operand values.  They may @code{FAIL}, in which case the
 compiler falls back to another expansion.
+
+@mdindex bitcompress@var{m}3
+@item @samp{bitcompress@var{m}3}
+Perform bit compression (parallel bit extract) of operands 1 and 2
+and store result in operand 0.  All three operands have the same scalar
+integer mode @var{m}, and the operands are treated as unsigned.
+This is equivalent to the C code:
+@smallexample
+unsigned_type r = 0;
+for (int i = 0, j = 0; i < width; i++)
+  @{
+    bool mask_bit = (op1 >> i) & 1;
+    r |= (mask_bit & (op0 >> i)) << j;
+    j += mask_bit;
+  @}
+op0 = r;
+@end smallexample
+where @code{width} is the bit size of mode @var{m}.  A pattern in
+mode @var{m} is also used for narrower operations, by zero extending
+the operands to mode @var{m}.
+
+@samp{bitcompress@var{m}3} does not have to handle all operand values.
+They may @code{FAIL}, in which case the compiler falls back to another
+expansion.
+
+@mdindex bitexpand@var{m}3
+@item @samp{bitexpand@var{m}3}
+Perform bit expansion (parallel bit deposit) of operands 1 and 2
+and store result in operand 0.  All three operands have the same scalar
+integer mode @var{m}, and the operands are treated as unsigned.
+This is equivalent to the C code:
+@smallexample
+unsigned_type r = 0;
+for (int i = 0, j = 0; i < width; i++)
+  @{
+    bool mask_bit = (op1 >> i) & 1;
+    r |= (mask_bit & (op0 >> j)) << i;
+    j += mask_bit;
+  @}
+op0 = r;
+@end smallexample
+where @code{width} is the bit size of mode @var{m}.  A pattern in
+mode @var{m} is also used for narrower operations, by zero extending
+the operands to mode @var{m}.
+
+@samp{bitexpand@var{m}3} does not have to handle all operand values.
+They may @code{FAIL}, in which case the compiler falls back to another
+expansion.
 
 @mdindex neg@var{m}2
 @mdindex ssneg@var{m}2
@@ -5863,6 +5915,7 @@ This pattern is not allowed to @code{FAIL}.
 @mdindex popcount@var{m}2
 @item @samp{popcount@var{m}2}
 Store into operand 0 the number of 1-bits in operand 1.
+For vector modes, this is an elementwise popcount.
 
 @var{m} is either a scalar or vector integer mode.  When it is a scalar,
 operand 1 has mode @var{m} but operand 0 can have whatever scalar
@@ -5877,6 +5930,7 @@ This pattern is not allowed to @code{FAIL}.
 @item @samp{parity@var{m}2}
 Store into operand 0 the parity of operand 1, i.e.@: the number of 1-bits
 in operand 1 modulo 2.
+For vector modes, this is an elementwise parity.
 
 @var{m} is either a scalar or vector integer mode.  When it is a scalar,
 operand 1 has mode @var{m} but operand 0 can have whatever scalar
@@ -6010,10 +6064,11 @@ String compare instruction, with five operands.  Operand 0 is the output;
 it has mode @var{m}.  The remaining four operands are like the operands
 of @samp{cpymem@var{m}}.  The two memory blocks specified are compared
 byte by byte in lexicographic order starting at the beginning of each
-string.  The instruction is not allowed to prefetch more than one byte
-at a time since either string may end in the first byte and reading past
-that may access an invalid page or segment and cause a fault.  The
-comparison terminates early if the fetched bytes are different or if
+string.  Since either string may end in the first byte, the instruction
+is not allowed to read more than one byte at a time unless the target
+knows that the wider reads cannot fault, for example because they stay
+within an aligned block that contains a byte the comparison has to read.
+The comparison terminates early if the fetched bytes are different or if
 they are equal to zero.  The effect of the instruction is to store a
 value in operand 0 whose sign indicates the result of the comparison.
 
@@ -6030,11 +6085,11 @@ compiler knows that both source and destination are word-aligned,
 it may provide the value 4 for this operand.
 
 The two memory blocks specified are compared byte by byte in lexicographic
-order starting at the beginning of each string.  The instruction is not allowed
-to prefetch more than one byte at a time since either string may end in the
-first byte and reading past that may access an invalid page or segment and
-cause a fault.  The comparison will terminate when the fetched bytes
-are different or if they are equal to zero.  The effect of the
+order starting at the beginning of each string.  As for
+@samp{cmpstrn@var{m}}, the instruction is not allowed to read more than one
+byte at a time unless the target knows that the wider reads cannot fault.
+The comparison will terminate when the fetched bytes are different or if
+they are equal to zero.  The effect of the
 instruction is to store a value in operand 0 whose sign indicates the
 result of the comparison.
 
@@ -7925,6 +7980,49 @@ of @code{QI} elements.
 
 This pattern is not allowed to @code{FAIL}.
 
+@mdindex mask_ff_hssr_load@var{m}@var{n}
+@item @samp{mask_ff_hssr_load@var{m}@var{n}}
+Perform a masked first-faulting hardware-safe-speculative load of vector from
+memory operand 1 of mode @var{m} into register operand 0.  The mask is provided
+in register operand 2 of mode @var{n}.  Operand 3 (the ``else value'') is of
+mode @var{m} and specifies which value is loaded when the mask is unset.  The
+predicate of operand 3 must only accept the else values that the target actually
+supports.  Currently three values are attempted, zero, -1, and undefined.  GCC
+handles an else value of zero more efficiently than -1 or undefined.
+
+The instruction must also set the global HSSR state so it can be read by
+@samp{read_hssr_state@var{n}}.
+
+The load is considered live based on the liveness of the loaded value.  If the
+loaded value is not used, or an empty mask is used, then the load including the
+update to the HSSR state will be removed.
+
+The instruction should only fault if the first active element cannot be read.
+
+This pattern is not allowed to @code{FAIL}.
+
+@mdindex read_hssr_state@var{m}
+@item @samp{read_hssr_state@var{m}}
+Reads the global hardware safe speculative read state as a mask of mode @var{m}
+into register operand 0.
+
+This pattern is not allowed to @code{FAIL}.
+
+@mdindex set_hssr_state@var{m}
+@item @samp{set_hssr_state@var{m}}
+Sets the global HSSR state to be the mask in operand 0 of mode @var{m}.
+
+This pattern is not allowed to @code{FAIL}.
+
+@mdindex detect_hssr_fault@var{m}
+@item @samp{detect_hssr_fault@var{m}}
+Checks if the given hardware safe speculative read mask of mode @var{m} in
+operand 1 contains a partial read requiring a fixup path to be taken.
+
+Sets operand 0 of mode @samp{QI} to 1 if there is, and 0 otherwise.
+
+This pattern is not allowed to @code{FAIL}.
+
 @mdindex vec_perm@var{m}
 @item @samp{vec_perm@var{m}}
 Output a (variable) vector permutation.  Operand 0 is the destination
@@ -8006,6 +8104,40 @@ of vector operand 2.  Store the result in scalar operand 0.  Operand 2
 has vector mode @var{m} while operand 0 has the mode appropriate for one
 element of @var{m}.  Operand 1 has the usual mask mode for vectors of mode
 @var{m}; see @code{TARGET_VECTORIZE_GET_MASK_MODE}.
+
+@mdindex extract_first_active_@var{m}
+@item @code{extract_first_active_@var{m}}
+Find the first set bit in mask operand 1 and extract the associated element
+of vector operand 2.  Store the result in scalar operand 0.  Operand 2
+has vector mode @var{m} while operand 0 has the mode appropriate for one
+element of @var{m}.  Operand 1 has the usual mask mode for vectors of mode
+@var{m}; see @code{TARGET_VECTORIZE_GET_MASK_MODE}.
+
+@mdindex count_active_@var{m}
+@item @code{count_active_@var{m}}
+Count the active elements in vector mask operand 1 and store the result
+in scalar operand 0.  Each active element counts once, regardless of its
+representation.  Operand 0 must have an integer mode wide enough to hold
+the number of vector lanes.
+
+@mdindex index_first_active_@var{m}
+@item @code{index_first_active_@var{m}}
+Find the first set bit in mask operand 1 and store the zero-based element
+index in scalar operand 0.  The result is unspecified if no elements are
+active; this does not cause undefined behavior.  Operand 0 must have an
+integer mode wide enough to hold every valid lane index.
+
+@mdindex take_incl_active_@var{m}
+@item @code{take_incl_active_@var{m}}
+Set every element of mask operand 0 up to and including the first active
+element of mask operand 1, and clear the remaining elements.  If operand 1
+has no active elements, set all elements of operand 0.
+
+@mdindex take_excl_active_@var{m}
+@item @code{take_excl_active_@var{m}}
+Set every element of mask operand 0 before the first active element of mask
+operand 1, and clear the remaining elements.  If operand 1 has no active
+elements, set all elements of operand 0.
 
 @mdindex fold_extract_last_@var{m}
 @item @code{fold_extract_last_@var{m}}
@@ -8433,7 +8565,8 @@ This pattern is not allowed to @code{FAIL}.
 @mdindex cmls@var{m}4
 @item @samp{cmls@var{m}4}
 Perform a vector multiply and subtract that is semantically the same as
-a multiply and subtract of complex numbers.
+a multiply and subtract of complex numbers, where the product is subtracted
+from the accumulator operand 3.
 
 @smallexample
   complex TYPE op0[N];
@@ -8442,7 +8575,7 @@ a multiply and subtract of complex numbers.
   complex TYPE op3[N];
   for (int i = 0; i < N; i += 1)
     @{
-      op0[i] = op1[i] * op2[i] - op3[i];
+      op0[i] = op3[i] - op1[i] * op2[i];
     @}
 @end smallexample
 
@@ -8457,7 +8590,8 @@ This pattern is not allowed to @code{FAIL}.
 @item @samp{cmls_conj@var{m}4}
 Perform a vector multiply by conjugate and subtract that is semantically
 the same as a multiply and subtract of complex numbers where the second
-multiply arguments is conjugated.
+multiply arguments is conjugated and the product is subtracted from the
+accumulator operand 3.
 
 @smallexample
   complex TYPE op0[N];
@@ -8466,7 +8600,7 @@ multiply arguments is conjugated.
   complex TYPE op3[N];
   for (int i = 0; i < N; i += 1)
     @{
-      op0[i] = op1[i] * conj (op2[i]) - op3[i];
+      op0[i] = op3[i] - op1[i] * conj (op2[i]);
     @}
 @end smallexample
 
@@ -8784,15 +8918,92 @@ for (i = 0; i < GET_MODE_NUNITS (@var{m}); i++)
             : op5[i]);
 @end smallexample
 
+@mdindex cond_count_active_@var{mode}
+@item @samp{cond_count_active_@var{mode}}
+Set operand 0 to the number of active elements in operand 2 under the mask
+in operand 1.  Operand 0 has a scalar integer mode.  Operands 1 and 2 have
+mode @var{mode}.  Operand 0 must be wide enough to hold the number of lanes.
+
+@mdindex cond_len_count_active_@var{mode}
+@item @samp{cond_len_count_active_@var{mode}}
+Like @samp{cond_count_active_@var{mode}}, but additionally ignore elements
+whose index is greater than or equal to operand 3 minus operand 4.
+Operand 3 has whichever integer mode the target prefers, and operand 4 is
+a bias.
+
+@mdindex cond_index_first_active_@var{mode}
+@item @samp{cond_index_first_active_@var{mode}}
+Set operand 0 to the index of the first active element in operand 2 under
+the mask in operand 1.  Operand 0 has a scalar integer mode.  Operands 1
+and 2 have mode @var{mode}.  The result is unspecified if the selected
+mask has no active elements; this does not cause undefined behavior.
+Operand 0 must be wide enough to hold every valid lane index.
+
+@mdindex cond_len_index_first_active_@var{mode}
+@item @samp{cond_len_index_first_active_@var{mode}}
+Like @samp{cond_index_first_active_@var{mode}}, but additionally ignore
+elements whose index is greater than or equal to operand 3 minus operand 4.
+Operand 3 has whichever integer mode the target prefers, and
+operand 4 is a bias.
+
+@mdindex cond_len_any_active_@var{mode}
+@item @samp{cond_len_any_active_@var{mode}}
+Set scalar integer operand 0 to 1 if at least one element of operand 2 is
+active under the mask in operand 1 and has an index less than the sum of
+operands 3 and 4, and to 0 otherwise.  Operands 1 and 2 have mode
+@var{mode}, operand 3 has whichever integer mode the target prefers, and
+operand 4 is a bias.
+
+@mdindex cond_take_incl_active_@var{mode}
+@item @samp{cond_take_incl_active_@var{mode}}
+Find the first element that is active in both operands 1 and 2.  Under the
+mask in operand 1, set operand 0's elements up to and including that element
+and clear the rest.  Copy operand 3 to operand 0 outside the mask.
+Operands 0, 1, 2 and 3 have mode @var{mode}.
+
+@mdindex cond_len_take_incl_active_@var{mode}
+@item @samp{cond_len_take_incl_active_@var{mode}}
+Like @samp{cond_take_incl_active_@var{mode}}, but additionally ignore
+elements whose index is greater than or equal to operand 4 minus operand 5.
+Operand 4 has whichever integer mode the target prefers, and
+operand 5 is a bias.
+
+@mdindex cond_take_excl_active_@var{mode}
+@item @samp{cond_take_excl_active_@var{mode}}
+Find the first element that is active in both operands 1 and 2.  Under the
+mask in operand 1, set operand 0's elements before that element and clear
+the rest.  Copy operand 3 to operand 0 outside the mask.  Operands 0, 1, 2
+and 3 have mode @var{mode}.
+
+@mdindex cond_len_take_excl_active_@var{mode}
+@item @samp{cond_len_take_excl_active_@var{mode}}
+Like @samp{cond_take_excl_active_@var{mode}}, but additionally ignore
+elements whose index is greater than or equal to operand 4 minus operand 5.
+Operand 4 has whichever integer mode the target prefers, and
+operand 5 is a bias.
+
+@mdindex cond_vec_cmp@var{m}@var{n}
+@item @samp{cond_vec_cmp@var{m}@var{n}}
+Set operand 0 to the result of applying comparison operand 1 to operands
+3 and 4, after applying predicate mask operand 2.  Operand 0 has mode
+@var{n}; operands 3 and 4 have mode @var{m}.  Operand 2 has the mode
+returned by @code{TARGET_VECTORIZE_GET_MASK_MODE} for @var{m}.
+
+@mdindex cond_len_vec_cmp@var{m}@var{n}
+@item @samp{cond_len_vec_cmp@var{m}@var{n}}
+Like @samp{cond_vec_cmp@var{m}@var{n}}, but additionally ignore elements
+whose index is greater than or equal to operand 5 minus operand 6.
+Operand 5 has whichever integer mode the target prefers, and operand 6 is
+a bias.
+
 @mdindex cbranch@var{mode}4
 @item @samp{cbranch@var{mode}4}
 Conditional branch instruction combined with a compare instruction.
 Operand 0 is a comparison operator.  Operand 1 and operand 2 are the
 first and second operands of the comparison, respectively.  Operand 3
-is the @code{code_label} to jump to.  For vectors this optab is only used for
-comparisons of VECTOR_BOOLEAN_TYPE_P values and it never called for
-data-registers.  Data vector operands should use one of the patterns below
-instead.
+is the @code{code_label} to jump to.  For vectors this optab is used for
+materialized masks (@code{VECTOR_BOOLEAN_TYPE_P} values).  @code{EQ} branches
+when all lanes are equal, and @code{NE} branches when any lane differs.
 
 @mdindex vec_cbranch_any@var{mode}
 @item @samp{vec_cbranch_any@var{mode}}
@@ -8803,16 +9014,34 @@ Operand 0 is a comparison operator.  Operand 1 and operand 2 are the
 first and second operands of the comparison, respectively.  Operand 3
 is the @code{code_label} to jump to.
 
-@mdindex vec_cbranch_all@var{mode}
-@item @samp{vec_cbranch_all@var{mode}}
+@smallexample
+for (i = 0; i < N; ++i)
+  if (a[i] > b[i])
+    goto L;
+
+vec_cbranch_any (GT, @{ 4, 1 @}, @{ 2, 2 @}, L) -> L
+@end smallexample
+
+@mdindex vec_cbranch_none@var{mode}
+@item @samp{vec_cbranch_none@var{mode}}
 Conditional branch instruction based on a vector compare that branches
-when all of the elementwise comparisons of the two input vectors is true.
+when no lane satisfies the supplied comparison.
 Operand 0 is a comparison operator.  Operand 1 and operand 2 are the
 first and second operands of the comparison, respectively.  Operand 3
 is the @code{code_label} to jump to.
 
-Note: In practice, the middle-end invokes the pattern when comparing a vector
-boolean against @{0,@dots{}@}, after dojump.cc has already swapped the branch labels.
+When folding a test of a vector mask against zero, the middle end passes the
+comparison that produced the mask.
+
+@smallexample
+match = false;
+for (i = 0; i < N; ++i)
+  match |= a[i] > b[i];
+if (!match)
+  goto L;
+
+vec_cbranch_none (GT, @{ 1, 2 @}, @{ 2, 2 @}, L) -> L
+@end smallexample
 
 @mdindex cond_vec_cbranch_any@var{mode}
 @item @samp{cond_vec_cbranch_any@var{mode}}
@@ -8821,44 +9050,62 @@ when at least one of the elementwise comparisons of the two input
 vectors is true.
 Operand 0 is a comparison operator.  Operand 1 is the mask operand.
 Operand 2 and operand 3 are the first and second operands of the comparison,
-respectively.  Operand 5 is the @code{code_label} to jump to.  Inactive lanes in
+respectively.  Operand 4 is the @code{code_label} to jump to.  Inactive lanes in
 the mask operand should not influence the decision to branch.
 
-@mdindex cond_vec_cbranch_all@var{mode}
-@item @samp{cond_vec_cbranch_all@var{mode}}
+@smallexample
+for (i = 0; i < N; ++i)
+  if (mask[i] && a[i] > b[i])
+    goto L;
+
+cond_vec_cbranch_any (GT, @{ 0, 1, 1, 0 @}, @{ 3, 0, 3, 0 @},
+                     @{ 2, 2, 2, 2 @}, L) -> L
+@end smallexample
+
+@mdindex cond_vec_cbranch_none@var{mode}
+@item @samp{cond_vec_cbranch_none@var{mode}}
 Masked conditional branch instruction based on a vector compare that branches
-when all of the elementwise comparisons of the two input vectors is true.
+when no active lane satisfies the supplied comparison.
 Operand 0 is a comparison operator.  Operand 1 is the mask operand.
 Operand 2 and operand 3 are the first and second operands of the comparison,
-respectively.  Operand 5 is the @code{code_label} to jump to.  Inactive lanes in
+respectively.  Operand 4 is the @code{code_label} to jump to.  Inactive lanes in
 the mask operand should not influence the decision to branch.
 
-Note: In practice, the middle-end invokes the pattern when comparing a vector
-boolean against @{0,@dots{}@}, after dojump.cc has already swapped the branch labels.
+@smallexample
+cond_vec_cbranch_none (GT, @{ 0, 1, 0, 0 @}, @{ 3, 0, 3, 0 @},
+                      @{ 2, 2, 2, 2 @}, L) -> L
+@end smallexample
 
 @mdindex cond_len_vec_cbranch_any@var{mode}
 @item @samp{cond_len_vec_cbranch_any@var{mode}}
-Len based conditional branch instruction based on a vector compare that branches
-when at least one of the elementwise comparisons of the two input
-vectors is true.
+Conditional branch based on a vector compare that branches when at least
+one active lane satisfies the supplied comparison.  A lane is active when
+its mask element is true and its index is less than the length minus the bias.
 Operand 0 is a comparison operator.  Operand 1 is the mask operand.  Operand 2
 and operand 3 are the first and second operands of the comparison, respectively.
 Operand 4 is the len operand and Operand 5 is the bias operand.  Operand 6 is
-the @code{code_label} to jump to.  Inactive lanes in the mask operand should not
-influence the decision to branch.
+the @code{code_label} to jump to.
 
-@mdindex cond_len_vec_cbranch_all@var{mode}
-@item @samp{cond_len_vec_cbranch_all@var{mode}}
-Len based conditional branch instruction based on a vector compare that branches
-when all of the elementwise comparisons of the two input vectors is true.
-Operand 0 is a comparison operator.  Operand 1 is the mask operand.  Operand 2
-and operand 3 are the first and second operands of the comparison, respectively.
-Operand 4 is the len operand and Operand 5 is the bias operand.  Operand 6 is
-the @code{code_label} to jump to. Inactive lanes in the mask operand should not
-influence the decision to branch.
+@smallexample
+for (i = 0; i < N; ++i)
+  if (i < len - bias && mask[i] && a[i] > b[i])
+    goto L;
 
-Note: In practice, the middle-end invokes the pattern when comparing a vector
-boolean against @{0,@dots{}@}, after dojump.cc has already swapped the branch labels.
+cond_len_vec_cbranch_any (GT, @{ 0, 1, 1, 0 @}, @{ 3, 0, 3, 0 @},
+                         @{ 2, 2, 2, 2 @}, 3, 0, L) -> L
+cond_len_vec_cbranch_any (GT, @{ 0, 1, 1, 0 @}, @{ 3, 0, 3, 0 @},
+                         @{ 2, 2, 2, 2 @}, 3, 1, L) -> fall through
+@end smallexample
+
+@mdindex cond_len_vec_cbranch_none@var{mode}
+@item @samp{cond_len_vec_cbranch_none@var{mode}}
+Like @samp{cond_len_vec_cbranch_any@var{mode}}, with the same operands.  It
+branches when no active lane satisfies the supplied comparison.
+
+@smallexample
+cond_len_vec_cbranch_none (GT, @{ 0, 1, 1, 0 @}, @{ 3, 0, 3, 0 @},
+                          @{ 2, 2, 2, 2 @}, 3, 1, L) -> L
+@end smallexample
 
 @end table
 

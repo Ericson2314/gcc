@@ -235,18 +235,17 @@ gcc_gxx_libcxx_include_dir=
 AC_ARG_WITH(gxx-libcxx-include-dir,
 [AS_HELP_STRING([--with-gxx-libcxx-include-dir=DIR],
                 [specifies directory to find libc++ header files])],
-[case "${withval}" in
-yes)	AC_MSG_ERROR(bad value ${withval} given for libc++ include directory) ;;
-*)	gcc_gxx_libcxx_include_dir=$with_gxx_libcxx_include_dir ;;
-esac])
+[gcc_gxx_libcxx_include_dir=$with_gxx_libcxx_include_dir])
 
 # --with-gxx-libcxx-include-dir controls the enabling of the -stdlib option.
 # if --with-gxx-libcxx-include-dir is 'no' we disable the stdlib option.
+# if --with-gxx-libcxx-include-dir is 'yes' we enable the stdlib option and use
+# the default path within the installation.
 # if --with-gxx-libcxx-include-dir is unset we enable the stdlib option
-# based on the platform (to be available on platform versions where it is the
+# based on the platform (to be available on platform versions where it is the
 # default for the system tools). We also use a default path within the compiler
-# install tree.
-# Otherwise, we use the path provided and enable the stdlib option.
+# install tree.
+# Otherwise, we use the path provided and enable the stdlib option.
 # If both --with-sysroot and --with-gxx-libcxx-include-dir are passed, we
 # check to see if the latter starts with the former and, upon success, compute
 # gcc_gxx_libcxx_include_dir as relative to the sysroot.
@@ -254,16 +253,20 @@ gcc_gxx_libcxx_include_dir_add_sysroot=0
 gcc_enable_stdlib_opt=0
 if test x${gcc_gxx_libcxx_include_dir} != x; then
   if test x${gcc_gxx_libcxx_include_dir} = xno; then
-    # set defaults for the dir, but the option is disabled anyway.
+    # set defaults for the dir, but the option is disabled anyway.
     gcc_gxx_libcxx_include_dir=
+  elif test x${gcc_gxx_libcxx_include_dir} = xyes; then
+    # set defaults for the dir, and enable.
+    gcc_gxx_libcxx_include_dir=
+    gcc_enable_stdlib_opt=1
   else
     gcc_enable_stdlib_opt=1
   fi
 else
   case $target in
     *-darwin1[[1-9]]* | *-darwin2*)
-       # Default this on for Darwin versions which default to libcxx,
-       # and embed the path in the compiler install so that we get a
+       # Default this on for Darwin versions which default to libcxx,
+       # and embed the path in the compiler install so that we get a
        # self-contained toolchain.
        gcc_enable_stdlib_opt=1
        ;;
@@ -1563,10 +1566,16 @@ CXXFLAGS="$CXXFLAGS -I${srcdir} -I${srcdir}/../include $GMPINC"
 # The declaration checks include system.h, which includes gmp.h.  An
 # in-tree gmp is only configured, not built, when this script runs (see
 # configure-gcc in ../Makefile.def), so gmp.h must come from its
-# configure.  Stop here if gmp.h cannot be used.
+# configure.  Stop here if gmp.h cannot be used.  Like system.h, skip
+# the check when GENERATOR_FILE is defined, as it is in the nested
+# configure for the build machine, which must not use gmp.h.
 AC_MSG_CHECKING([whether gmp.h can be used])
-AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <gmp.h>]],
-				   [[mpz_t x; mpz_init (x);]])],
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#ifndef GENERATOR_FILE
+#include <gmp.h>
+#endif]],
+				   [[#ifndef GENERATOR_FILE
+mpz_t x; mpz_init (x);
+#endif]])],
   [AC_MSG_RESULT(yes)],
   [AC_MSG_RESULT(no)
    AC_MSG_ERROR([cannot compile with gmp.h using GMPINC ($GMPINC).
@@ -1827,7 +1836,6 @@ AS_HELP_STRING([--enable-win32-utf8-manifest],
 if test "x$enable_win32_utf8_manifest" != xno; then
   host_xmake_mingw=i386/x-mingw32-utf8
   host_extra_gcc_objs_mingw=utf8rc-mingw32.o
-  host_extra_objs_mingw=utf8-mingw32.o
 fi
 
 # --------------------------------------------------------
@@ -2317,11 +2325,12 @@ esac
 AC_ARG_ENABLE(win32-registry,
 [AS_HELP_STRING([--disable-win32-registry],
                 [disable lookup of installation paths in the
-                 Registry on Windows hosts])
-AS_HELP_STRING([--enable-win32-registry], [enable registry lookup (default)])
+                 Registry on Windows hosts (default)])
+AS_HELP_STRING([--enable-win32-registry], [enable registry lookup])
 AS_HELP_STRING([--enable-win32-registry=KEY],
                [use KEY instead of GCC version as the last portion
-                of the registry key])],,)
+                of the registry key])],,
+[enable_win32_registry=no])
 
 case $host_os in
   win32 | pe | cygwin* | mingw32*)
@@ -4688,6 +4697,17 @@ AS_HELP_STRING([--disable-fix-cortex-a53-843419],
   [Define if your assembler supports the lituse_jsrdirect relocation.])])
     ;;
 
+  bpf-*-*)
+    # The arena address space is implemented with the addr_space_cast
+    # instruction, so it can only be offered if gas can assemble one.
+    gcc_GAS_CHECK_FEATURE([addr_space_cast instruction],
+      gcc_cv_as_bpf_addr_space_cast,
+      [-mdialect=pseudoc], [r1 = addr_space_cast(r1, 0, 1)],,
+      [AC_DEFINE(HAVE_AS_BPF_ADDR_SPACE_CAST, 1,
+		[Define if your bpf assembler supports the addr_space_cast
+		 instruction, which the arena address space needs.])])
+    ;;
+
   avr-*-*)
     gcc_GAS_CHECK_FEATURE([--mlink-relax option], gcc_cv_as_avr_mlink_relax,
       [--mlink-relax], [.text],,
@@ -6256,6 +6276,19 @@ EOF
   rm -f conftest.s conftest.o conftest
 fi
 case "$target" in
+  arm*-*-netbsd*)
+    # EABI variants of netbsd use Dwarf-based unwinding.  Use the
+    # default detected above.
+    ;;
+  arm*-*-*eabi* | arm-wrs-vxworks7* | arm*-*-freebsd* | arm*-*-phoenix* \
+  | arm*-*-symbianelf* | arm*-*-rtems* | arm*-*-fuchsia* \
+  | tic6x*-*-* )
+    # Most other Arm EABI targets do not use dwarf-based unwinding
+    # tables, and require language-specific data to be emitted in the
+    # unwind table itself, not in a separate section.  Tic6x also uses
+    # this format.
+    gcc_cv_ld_eh_gc_sections=no
+    ;;
   hppa*-*-linux*)
     # ??? This apparently exposes a binutils bug with PC-relative relocations.
     gcc_cv_ld_eh_gc_sections=no
@@ -6859,65 +6892,63 @@ AC_ARG_ENABLE(libssp,
     ;;
 esac], [])
 
-# Test for stack protector support in target C library.
-AC_CACHE_CHECK(__stack_chk_fail in target C library,
-  gcc_cv_libc_provides_ssp,
-  [gcc_cv_libc_provides_ssp=no
-  if test "x$enable_libssp" = "xno"; then
-    gcc_cv_libc_provides_ssp=yes
-  elif test "x$enable_libssp" = "xyes"; then
-    gcc_cv_libc_provides_ssp=no
-  else
-    case "$target" in
-       *-*-musl*)
-	 # All versions of musl provide stack protector
-	 gcc_cv_libc_provides_ssp=yes;;
-       *-*-linux* | *-*-kfreebsd*-gnu)
-      # glibc 2.4 and later provides __stack_chk_fail and
-      # either __stack_chk_guard, or TLS access to stack guard canary.
-      GCC_GLIBC_VERSION_GTE_IFELSE([2], [4], [gcc_cv_libc_provides_ssp=yes], [
-      [if test -f $target_header_dir/features.h \
-	 && $EGREP '^[ 	]*#[ 	]*define[ 	]+__GNU_LIBRARY__[ 	]+([1-9][0-9]|[6-9])' \
-	    $target_header_dir/features.h > /dev/null; then
-	if $EGREP '^[ 	]*#[ 	]*define[ 	]+__UCLIBC__[ 	]+1' \
-	     $target_header_dir/features.h > /dev/null && \
-	     test -f $target_header_dir/bits/uClibc_config.h && \
-	     $EGREP '^[ 	]*#[ 	]*define[ 	]+__UCLIBC_HAS_SSP__[ 	]+1' \
-	     $target_header_dir/bits/uClibc_config.h > /dev/null; then
-	  gcc_cv_libc_provides_ssp=yes
-	fi
-      # all versions of Bionic support stack protector
-      elif test -f $target_header_dir/sys/cdefs.h \
-        && $EGREP '^[  ]*#[    ]*define[       ]+__BIONIC__[   ]+1' \
-           $target_header_dir/sys/cdefs.h > /dev/null; then
-         gcc_cv_libc_provides_ssp=yes
-      fi]])
-	;;
-       *-*-gnu*)
-	 # Avoid complicated tests (see
-	 # <http://gcc.gnu.org/ml/gcc/2008-10/msg00130.html>) and for now
-	 # simply assert that glibc does provide this, which is true for all
-	 # realistically usable GNU/Hurd configurations.
-	 # All supported versions of musl provide it as well
-	 gcc_cv_libc_provides_ssp=yes;;
-       *-*-darwin* | *-*-freebsd* | *-*-netbsd*)
-	 AC_CHECK_FUNC(__stack_chk_fail,[gcc_cv_libc_provides_ssp=yes],
-           [echo "no __stack_chk_fail on this target"])
-        ;;
-       *) gcc_cv_libc_provides_ssp=no ;;
-    esac
-  fi])
-
-if test x$gcc_cv_libc_provides_ssp = xyes; then
-  AC_DEFINE(TARGET_LIBC_PROVIDES_SSP, 1,
-	    [Define if your target C library provides stack protector support])
-fi
+# Test for stack protector support in the default C library, which
+# --enable-default-ssp needs.  For glibc, musl and Bionic the compiler
+# decides by itself (see DEFAULT_LIBC_PROVIDES_SSP in gcc.cc and
+# config/linux.h), so there is no check, and TARGET_LIBC_PROVIDES_SSP is
+# only defined for the other C libraries.
+case "$default_libc" in
+  glibc)
+    # glibc 2.4 and later provides __stack_chk_fail and
+    # either __stack_chk_guard, or TLS access to stack guard canary.
+    default_libc_provides_ssp=no
+    GCC_GLIBC_VERSION_GTE_IFELSE([2], [4], [default_libc_provides_ssp=yes])
+    ;;
+  musl | bionic)
+    # All versions of musl and Bionic provide stack protector support.
+    default_libc_provides_ssp=yes
+    ;;
+  *)
+    AC_CACHE_CHECK(__stack_chk_fail in target C library,
+      gcc_cv_libc_provides_ssp,
+      [gcc_cv_libc_provides_ssp=no
+      if test "x$enable_libssp" = "xno"; then
+	gcc_cv_libc_provides_ssp=yes
+      elif test "x$enable_libssp" = "xyes"; then
+	gcc_cv_libc_provides_ssp=no
+      else
+	case "$default_libc" in
+	  uclibc)
+	    # uClibc does if it was built with it.
+	    [if test -f $target_header_dir/bits/uClibc_config.h \
+	       && $EGREP '^[ 	]*#[ 	]*define[ 	]+__UCLIBC_HAS_SSP__[ 	]+1' \
+		  $target_header_dir/bits/uClibc_config.h > /dev/null; then
+	      gcc_cv_libc_provides_ssp=yes
+	    fi]
+	    ;;
+	  *)
+	    case "$target" in
+	      *-*-darwin* | *-*-freebsd* | *-*-netbsd*)
+		AC_CHECK_FUNC(__stack_chk_fail,[gcc_cv_libc_provides_ssp=yes],
+		  [echo "no __stack_chk_fail on this target"])
+		;;
+	    esac
+	    ;;
+	esac
+      fi])
+    if test x$gcc_cv_libc_provides_ssp = xyes; then
+      AC_DEFINE(TARGET_LIBC_PROVIDES_SSP, 1,
+		[Define if your target C library provides stack protector support])
+    fi
+    default_libc_provides_ssp=$gcc_cv_libc_provides_ssp
+    ;;
+esac
 
 # Check whether --enable-default-ssp was given.
 AC_ARG_ENABLE(default-ssp,
 [AS_HELP_STRING([--enable-default-ssp],
   [enable Stack Smashing Protection as default])],[
-if test x$gcc_cv_libc_provides_ssp = xyes; then
+if test x$default_libc_provides_ssp = xyes; then
   case "$target" in
     ia64*-*-*) enable_default_ssp=no ;;
     *) enable_default_ssp=$enableval ;;

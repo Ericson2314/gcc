@@ -28,7 +28,9 @@ noinst_LTLIBRARIES = libc++20convenience.la
 headers =
 
 if ENABLE_DUAL_ABI
-extra_string_inst_sources = cow-string-inst.cc
+extra_string_inst_sources = \
+  cow-string-inst.cc \
+  cow-chrono-inst.cc
 else
 extra_string_inst_sources =
 endif
@@ -39,6 +41,7 @@ inst_sources = \
 	sstream-inst.cc \
 	format-inst.cc \
 	string-inst.cc \
+	chrono-inst.cc \
 	$(extra_string_inst_sources)
 else
 # XTEMPLATE_FLAGS =
@@ -52,6 +55,7 @@ vpath % $(top_srcdir)/src/c++20
 if ENABLE_DUAL_ABI
 # These files should be rebuilt if the .cc prerequisite changes.
 cow-string-inst.lo cow-string-inst.o: string-inst.cc
+cow-chrono-inst.lo cow-chrono-inst.o: chrono-inst.cc
 endif
 
 # This needs access to std::text_encoding and to the internals of std::locale.
@@ -63,9 +67,9 @@ format.o: format.cc
 if ENABLE_EXTERN_TEMPLATE
 # The unicode literal version of formatters is exported, override the encoding accordingly
 format-inst.lo: format-inst.cc
-	$(LTCXXCOMPILE) -fexec-charset=UTF-8 -c $<
+	$(LTCXXCOMPILE) -std=gnu++26 -fexec-charset=UTF-8 -c $<
 format-inst.o: format-inst.cc
-	$(CXXCOMPILE) -fexec-charset=UTF-8 -c $<
+	$(CXXCOMPILE) -std=gnu++26 -fexec-charset=UTF-8 -c $<
 endif
 
 if GLIBCXX_HOSTED

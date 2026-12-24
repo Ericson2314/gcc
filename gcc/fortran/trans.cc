@@ -48,6 +48,10 @@ const char gfc_msg_fault[] = N_("Array reference out of bounds");
 /* Nonzero if we're translating a defined assignment call. */
 int is_assign_call = 0;
 
+/* Incremented by gfc_conv_procedure_call while it evaluates actual
+   arguments.  */
+int actual_arg_level = 0;
+
 /* Advance along TREE_CHAIN n times.  */
 
 tree
@@ -1362,6 +1366,8 @@ gfc_add_comp_finalizer_call (stmtblock_t *block, tree decl, gfc_component *comp,
       cond = fold_build2_loc (input_location, NE_EXPR, logical_type_node,
 			    tmp, fold_convert (TREE_TYPE (tmp),
 						 null_pointer_node));
+      /* The component is deallocated after it is finalized.  */
+      fini_coarray = true;
     }
   else
     cond = logical_true_node;
@@ -1407,11 +1413,12 @@ gfc_add_comp_finalizer_call (stmtblock_t *block, tree decl, gfc_component *comp,
 
 
 /* Add a call to the finalizer, using the passed *expr. Returns
-   true when a finalizer call has been inserted.  */
+   true when a finalizer call has been inserted.  FINI_COARRAY is true
+   when EXPR is about to be deallocated.  */
 
 bool
 gfc_add_finalizer_call (stmtblock_t *block, gfc_expr *expr2,
-			tree class_container)
+			tree class_container, bool fini_coarray)
 {
   tree tmp;
   gfc_ref *ref;
@@ -1482,7 +1489,8 @@ gfc_add_finalizer_call (stmtblock_t *block, gfc_expr *expr2,
 
   tmp = build_call_expr_loc (input_location, final_se.expr, 3,
 			     desc_se.expr, size_se.expr,
-			     boolean_false_node);
+			     fini_coarray ? boolean_true_node
+					  : boolean_false_node);
 
   gfc_add_expr_to_block (&tmp_block, tmp);
 
@@ -1665,8 +1673,9 @@ gfc_finalize_tree_expr (gfc_se *se, gfc_symbol *derived,
   /* Derived type function results with components that have defined
      assignments are handled in resolve.cc(generate_component_assignments),
      unless the assignment was replaced by a subroutine call to the
-     subroutine associated with the assignment operator. */
-  if ( ! is_assign_call
+     subroutine associated with the assignment operator.  An actual
+     argument is never the right-hand side of such an assignment.  */
+  if ( ! is_assign_call && ! actual_arg_level
        && derived && (derived->attr.is_c_interop
        || derived->attr.is_iso_c
        || derived->attr.is_bind_c
@@ -1958,7 +1967,7 @@ gfc_deallocate_with_status (tree pointer, tree status, tree errmsg, tree errlen,
   gfc_start_block (&non_null);
   if (add_when_allocated)
     gfc_add_expr_to_block (&non_null, add_when_allocated);
-  gfc_add_finalizer_call (&non_null, expr, class_container);
+  gfc_add_finalizer_call (&non_null, expr, class_container, true);
   if (coarray_dealloc_mode == GFC_CAF_COARRAY_NOCOARRAY
       || flag_coarray != GFC_FCOARRAY_LIB)
     {
@@ -2135,7 +2144,8 @@ gfc_deallocate_scalar_with_status (tree pointer, tree status, tree label_finish,
   gfc_start_block (&non_null);
 
   /* Free allocatable components.  */
-  finalizable = gfc_add_finalizer_call (&non_null, expr, class_container);
+  finalizable = gfc_add_finalizer_call (&non_null, expr, class_container,
+					true);
   if (!finalizable && ts.type == BT_DERIVED && ts.u.derived->attr.alloc_comp)
     {
       int caf_mode = coarray
@@ -2704,7 +2714,14 @@ trans_code (gfc_code * code, tree cond)
 	case EXEC_OMP_TILE:
 	case EXEC_OMP_UNROLL:
 	case EXEC_OMP_WORKSHARE:
-	  res = gfc_trans_omp_directive (code);
+	  {
+	    /* A DO CONCURRENT inside TARGET DATA may still become an
+	       OpenMP loop.  */
+	    int depth = code->op != EXEC_OMP_TARGET_DATA;
+	    gfc_omp_construct_depth += depth;
+	    res = gfc_trans_omp_directive (code);
+	    gfc_omp_construct_depth -= depth;
+	  }
 	  break;
 
 	case EXEC_OACC_CACHE:
@@ -2726,7 +2743,9 @@ trans_code (gfc_code * code, tree cond)
 	case EXEC_OACC_INIT:
 	case EXEC_OACC_SHUTDOWN:
 	case EXEC_OACC_SET:
+	  gfc_omp_construct_depth++;
 	  res = gfc_trans_oacc_directive (code);
+	  gfc_omp_construct_depth--;
 	  break;
 
 	default:

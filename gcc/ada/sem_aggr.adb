@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -31,6 +31,7 @@ with Elists;         use Elists;
 with Errid;          use Errid;
 with Errout;         use Errout;
 with Expander;       use Expander;
+with Exp_Aggr;       use Exp_Aggr;
 with Exp_Tss;        use Exp_Tss;
 with Exp_Util;       use Exp_Util;
 with Freeze;         use Freeze;
@@ -2079,7 +2080,7 @@ package body Sem_Aggr is
                   In_Assoc : constant Boolean :=
                     Nkind (Parent (Expr)) in N_Component_Association
                                            | N_Iterated_Component_Association;
-                  New_Expr : constant Node_Id := Copy_Separate_Tree (Expr);
+                  New_Expr : constant Node_Id := New_Copy_Tree (Expr);
 
                begin
                   Set_Parent (New_Expr, Parent (Expr));
@@ -2190,6 +2191,10 @@ package body Sem_Aggr is
 
          if Present (Iterator_Specification (N)) then
             Preanalyze (Iterator_Specification (N));
+
+         elsif Reverse_Present (N) then
+            Error_Msg_N ("REVERSE not allowed for a choice list", N);
+            return Failure;
 
          --  Otherwise, analyze discrete choices and make the index visible
 
@@ -2562,18 +2567,8 @@ package body Sem_Aggr is
                      Choice : constant Node_Id :=
                        First (Discrete_Choices (Assoc));
                      Copy   : Node_Id;
+
                   begin
-
-                     --  A copy of Choice is made before it's analyzed,
-                     --  to preserve prefixed calls in their original form,
-                     --  because otherwise the analysis of Choice can transform
-                     --  such calls to normal form, and the later analysis of
-                     --  the iterator_specification created below may trigger
-                     --  an error on the call (in the case where the function
-                     --  is not directly visible).
-
-                     Copy := Copy_Separate_Tree (Choice);
-
                      --  This is an association with a Defining_Identifier and
                      --  Discrete_Choice_List, but if the latter has a single
                      --  choice denoting an object (including a function call)
@@ -2582,6 +2577,16 @@ package body Sem_Aggr is
                      --  association accordingly.
 
                      if No (Next (Choice)) then
+                        --  A copy of Choice is made before it's analyzed,
+                        --  to preserve prefixed calls in their original form,
+                        --  because otherwise the analysis can transform such
+                        --  calls to normal form, and the later analysis of the
+                        --  iterator_specification created below may trigger an
+                        --  error on the call (in the case where the function
+                        --  is not directly visible).
+
+                        Copy := Copy_Separate_Tree (Choice);
+
                         Analyze (Choice);
 
                         if Is_Object_Reference (Choice)
@@ -4526,7 +4531,7 @@ package body Sem_Aggr is
                if Inside_A_Generic then
                   Expr := Expression (Assoc);
                else
-                  Expr := Copy_Separate_Tree (Expression (Assoc));
+                  Expr := New_Copy_Tree (Expression (Assoc));
                end if;
                Set_Parent (Expr, Assoc);
                Preanalyze_And_Resolve (Expr, Component_Type (Typ));
@@ -5912,33 +5917,6 @@ package body Sem_Aggr is
       -----------------------
 
       procedure Resolve_Aggr_Expr (Expr : Node_Id; Component : Entity_Id) is
-         function Has_Expansion_Delayed (Expr : Node_Id) return Boolean;
-         --  If the expression is an aggregate (possibly qualified) then its
-         --  expansion is delayed until the enclosing aggregate is expanded
-         --  into assignments. In that case, do not generate checks on the
-         --  expression, because they will be generated later, and will other-
-         --  wise force a copy (to remove side effects) that would leave a
-         --  dynamic-sized aggregate in the code, something that gigi cannot
-         --  handle.
-
-         ---------------------------
-         -- Has_Expansion_Delayed --
-         ---------------------------
-
-         function Has_Expansion_Delayed (Expr : Node_Id) return Boolean is
-         begin
-            return
-               (Nkind (Expr) in N_Aggregate | N_Extension_Aggregate
-                 and then Present (Etype (Expr))
-                 and then Is_Record_Type (Etype (Expr))
-                 and then Expansion_Delayed (Expr))
-              or else
-                (Nkind (Expr) = N_Qualified_Expression
-                  and then Has_Expansion_Delayed (Expression (Expr)));
-         end Has_Expansion_Delayed;
-
-         --  Local variables
-
          Expr_Type : Entity_Id := Empty;
          New_C     : Entity_Id := Component;
          New_Expr  : Node_Id;
@@ -6053,17 +6031,30 @@ package body Sem_Aggr is
             Error_Msg_N ("dynamically tagged expression not allowed", Expr);
          end if;
 
-         if not Has_Expansion_Delayed (Expr) then
+         --  If the expression is a (qualified) delayed aggregate, then its
+         --  expansion is delayed until the enclosing aggregate is expanded
+         --  into assignments. In that case, do not generate checks on the
+         --  expression, because they will be generated later, and will other-
+         --  wise force a copy (to remove side effects) that would leave a
+         --  dynamic-sized aggregate in the code, something that gigi cannot
+         --  handle.
+
+         if Is_Delayed_Aggregate (Expr)
+           and then Is_Record_Type (Expr_Type)
+         then
+            null;
+         else
             Aggregate_Constraint_Checks (Expr, Expr_Type);
          end if;
 
-         --  If an aggregate component has a type with predicates, an explicit
-         --  predicate check must be applied, as for an assignment statement,
-         --  because the aggregate might not be expanded into individual
-         --  component assignments.
+         --  If a component has a type with predicates, a predicate check must
+         --  be applied to the expression now, as for an assignment statement,
+         --  because the aggregate might not be expanded into component-wise
+         --  assignments, except for a conditional expression whose expansion
+         --  is delayed, which forces component-wise handling (see Exp_Aggr).
 
          if Has_Predicates (Expr_Type)
-           and then Analyzed (Expr)
+           and then not Is_Delayed_Conditional_Expression (Expr)
          then
             Apply_Predicate_Check (Expr, Expr_Type);
          end if;

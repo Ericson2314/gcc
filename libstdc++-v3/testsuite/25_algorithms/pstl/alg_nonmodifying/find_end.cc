@@ -1,8 +1,7 @@
 // -*- C++ -*-
-// { dg-options "-ltbb" }
 // { dg-do run { target c++17 } }
 // { dg-timeout-factor 4 }
-// { dg-require-effective-target tbb_backend }
+// { dg-add-options pstl }
 
 //===-- find_end.pass.cpp -------------------------------------------------===//
 //

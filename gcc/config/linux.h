@@ -117,6 +117,60 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 #undef TARGET_HAS_BIONIC
 #define TARGET_HAS_BIONIC (OPTION_BIONIC)
 
+/* Whether each C library provides stack protector support: glibc does since
+   version 2.4, and musl and Bionic always do.  Only for uClibc does it take
+   configure to tell, and then only when uClibc is the default libc.  */
+#if defined (TARGET_GLIBC_MAJOR) \
+    && TARGET_GLIBC_MAJOR * 1000 + TARGET_GLIBC_MINOR >= 2004
+#define LINUX_GLIBC_PROVIDES_SSP 1
+#else
+#define LINUX_GLIBC_PROVIDES_SSP 0
+#endif
+
+#if DEFAULT_LIBC == LIBC_UCLIBC && defined (TARGET_LIBC_PROVIDES_SSP)
+#define LINUX_UCLIBC_PROVIDES_SSP 1
+#else
+#define LINUX_UCLIBC_PROVIDES_SSP 0
+#endif
+
+#if DEFAULT_LIBC == LIBC_GLIBC
+#define DEFAULT_LIBC_PROVIDES_SSP LINUX_GLIBC_PROVIDES_SSP
+#elif DEFAULT_LIBC == LIBC_UCLIBC
+#define DEFAULT_LIBC_PROVIDES_SSP LINUX_UCLIBC_PROVIDES_SSP
+#else
+#define DEFAULT_LIBC_PROVIDES_SSP 1
+#endif
+
+#if LINUX_GLIBC_PROVIDES_SSP
+#define LINUX_GLIBC_LINK_SSP_LIBS ""
+#define LINUX_GLIBC_SSP_GUARD SSP_TLS_GUARD_SPEC
+#else
+#define LINUX_GLIBC_LINK_SSP_LIBS "-lssp_nonshared -lssp"
+#define LINUX_GLIBC_SSP_GUARD ""
+#endif
+
+#if LINUX_UCLIBC_PROVIDES_SSP
+#define LINUX_UCLIBC_LINK_SSP_LIBS ""
+#define LINUX_UCLIBC_SSP_GUARD SSP_TLS_GUARD_SPEC
+#else
+#define LINUX_UCLIBC_LINK_SSP_LIBS "-lssp_nonshared -lssp"
+#define LINUX_UCLIBC_SSP_GUARD ""
+#endif
+
+#undef LINK_SSP_LIBS_SPEC
+#define LINK_SSP_LIBS_SPEC						\
+  CHOOSE_DYNAMIC_LINKER (/* glibc */ LINUX_GLIBC_LINK_SSP_LIBS,		\
+			 /* uClibc */ LINUX_UCLIBC_LINK_SSP_LIBS,		\
+			 /* Bionic */ "",					\
+			 /* musl */ "")
+
+#undef SSP_GUARD_SPEC
+#define SSP_GUARD_SPEC							\
+  CHOOSE_DYNAMIC_LINKER (/* glibc */ LINUX_GLIBC_SSP_GUARD,		\
+			 /* uClibc */ LINUX_UCLIBC_SSP_GUARD,		\
+			 /* Bionic */ SSP_TLS_GUARD_SPEC,		\
+			 /* musl */ SSP_TLS_GUARD_SPEC)
+
 /* musl avoids problematic includes by rearranging the include directories.
  * Unfortunately, this is mostly duplicated from cppdefault.cc */
 #if DEFAULT_LIBC == LIBC_MUSL

@@ -105,13 +105,22 @@ public:
 
   /* region consolidation.  */
   const root_region *get_root_region () const { return &m_root_region; }
-  const stack_region * get_stack_region () const { return &m_stack_region; }
-  const heap_region *get_heap_region () const { return &m_heap_region; }
-  const code_region *get_code_region () const { return &m_code_region; }
-  const globals_region *get_globals_region () const
-  {
-    return &m_globals_region;
-  }
+
+  const memory_space_region *
+  get_stack_region () const { return &m_stack_region; }
+
+  const memory_space_region *
+  get_heap_region () const { return &m_heap_region; }
+
+  const memory_space_region *
+  get_code_region () const { return &m_code_region; }
+
+  const memory_space_region *
+  get_globals_region () const { return &m_globals_region; }
+
+  const memory_space_region *
+  get_private_region () const { return &m_private_region; }
+
   const errno_region *get_errno_region () const { return &m_errno_region; }
   const function_region *get_region_for_fndecl (tree fndecl);
   const label_region *get_region_for_label (tree label);
@@ -160,14 +169,47 @@ public:
   /* Dynamically-allocated region instances.
      The number of these within the analysis can grow arbitrarily.
      They are still owned by the manager.  */
-  const region *
+  const cluster_region *
   get_or_create_region_for_heap_alloc (const bitmap &base_regs_in_use);
-  const region *create_region_for_alloca (const frame_region *frame);
+  const cluster_region *
+  create_region_for_alloca (const frame_region *frame);
 
   void log_stats (logger *logger, bool show_objs) const;
 
+
+  /* The analyzer has two phases:
+
+     (a) exploring/creating the exploded_graph and recording possible
+     diagnostics, with somewhat loose constraint-tracking
+
+     (b) emitting those diagnostics, with stricter feasibility-checking
+     along the execution path (to try to filter out false positives)
+
+     This flag indicates that we want the stricter checking for phase (b).
+
+     It affects:
+
+     (i) complexity-checking in region_model_manager: When we're building
+     the exploded graph we want to simplify overly-complicated symbolic
+     values down to "UNKNOWN" to try to avoid state explosions and unbounded
+     chains of exploration.
+
+     However, when we're building the feasibility graph for a diagnostic
+     (actually a tree), we don't want UNKNOWN values, as conditions on them
+     are also unknown: we don't want to have a contradiction such as a path
+     where (VAL != 0) and then (VAL == 0) along the same path.
+
+     (ii) the creation of unknown_svalue instances in general.  During
+     feasibility-checking we create unique svalues instead, to avoid
+     paradoxes in paths.
+
+     (iii) whether to honor param_analyzer_max_constraints: during
+     feasibility checking we ignore this limit, so that we don't reject
+     storing constraints.  */
+
   void begin_checking_feasibility (void) { m_checking_feasibility = true; }
   void end_checking_feasibility (void) { m_checking_feasibility = false; }
+  bool checking_feasibility_p () const { return m_checking_feasibility; }
 
   logger *get_logger () const { return m_logger; }
 
@@ -203,8 +245,10 @@ private:
   const call_string m_empty_call_string;
 
   root_region m_root_region;
-  stack_region m_stack_region;
-  heap_region m_heap_region;
+  memory_space_region m_stack_region;
+  memory_space_region m_heap_region;
+  memory_space_region m_read_only_region;
+  memory_space_region m_private_region;
 
   /* svalue consolidation.  */
   typedef std::map<constant_svalue::key_t, constant_svalue *> constants_map_t;
@@ -222,7 +266,8 @@ private:
 		   setjmp_svalue *> setjmp_values_map_t;
   setjmp_values_map_t m_setjmp_values_map;
 
-  typedef std::map<const region *, initial_svalue *> initial_values_map_t;
+  typedef std::map<const cluster_region *,
+		   initial_svalue *> initial_values_map_t;
   initial_values_map_t m_initial_values_map;
 
   typedef std::map<pointer_svalue::key_t, pointer_svalue *> pointer_values_map_t;
@@ -267,7 +312,7 @@ private:
 
   /* region consolidation.  */
 
-  code_region m_code_region;
+  memory_space_region m_code_region;
   typedef std::map<tree, function_region *> fndecls_map_t;
   typedef fndecls_map_t::iterator fndecls_iterator_t;
   fndecls_map_t m_fndecls_map;
@@ -276,12 +321,12 @@ private:
   typedef labels_map_t::iterator labels_iterator_t;
   labels_map_t m_labels_map;
 
-  globals_region m_globals_region;
+  memory_space_region m_globals_region;
   typedef std::map<tree, decl_region *> globals_map_t;
   typedef globals_map_t::iterator globals_iterator_t;
   globals_map_t m_globals_map;
 
-  thread_local_region m_thread_local_region;
+  memory_space_region m_thread_local_region;
   errno_region m_errno_region;
 
   consolidation_map<field_region> m_field_regions;
@@ -302,10 +347,10 @@ private:
 
   known_function_manager m_known_fn_mgr;
 
-  /* "Dynamically-allocated" region instances.
+  /* "Dynamically-allocated" cluster_region instances.
      The number of these within the analysis can grow arbitrarily.
      They are still owned by the manager.  */
-  auto_delete_vec<region> m_managed_dynamic_regions;
+  auto_delete_vec<cluster_region> m_managed_dynamic_regions;
 };
 
 } // namespace ana

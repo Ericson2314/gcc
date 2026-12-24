@@ -459,6 +459,8 @@ extern unsigned char ix86_tune_features[X86_TUNE_LAST];
 	 : TARGET_FUSE_CMP_AND_BRANCH_32)
 #define TARGET_FUSE_CMP_AND_BRANCH_SOFLAGS \
 	ix86_tune_features[X86_TUNE_FUSE_CMP_AND_BRANCH_SOFLAGS]
+#define TARGET_FUSE_CMP_AND_BRANCH_RESTRICTED_ENCODING \
+	ix86_tune_features[X86_TUNE_FUSE_CMP_AND_BRANCH_RESTRICTED_ENCODING]
 #define TARGET_FUSE_ALU_AND_BRANCH \
 	ix86_tune_features[X86_TUNE_FUSE_ALU_AND_BRANCH]
 #define TARGET_FUSE_ALU_AND_BRANCH_MEM \
@@ -967,9 +969,7 @@ extern const char *host_detect_local_cpu (int argc, const char **argv);
 
 /* Standard register usage.  */
 
-/* This processor has special stack-like registers.  See reg-stack.cc
-   for details.  */
-
+/* This processor has special stack-like registers.  */
 #define STACK_REGS
 
 #define IS_STACK_MODE(MODE)				\
@@ -1591,6 +1591,14 @@ enum reg_class
 #define CC_REG_P(X) (REG_P (X) && CC_REGNO_P (REGNO (X)))
 #define CC_REGNO_P(X) ((X) == FLAGS_REG)
 
+#define MOD2_SSE_REGNO_P(N) ((N) == XMM0_REG || (N) == XMM2_REG  \
+			     || (N) == XMM4_REG  || (N) == XMM6_REG  \
+			     || (N) == XMM8_REG  || (N) == XMM10_REG \
+			     || (N) == XMM12_REG || (N) == XMM14_REG \
+			     || (N) == XMM16_REG || (N) == XMM18_REG \
+			     || (N) == XMM20_REG || (N) == XMM22_REG \
+			     || (N) == XMM24_REG || (N) == XMM26_REG \
+			     || (N) == XMM28_REG || (N) == XMM30_REG)
 #define MOD4_SSE_REG_P(X) (REG_P (X) && MOD4_SSE_REGNO_P (REGNO (X)))
 #define MOD4_SSE_REGNO_P(N) ((N) == XMM0_REG  \
 			     || (N) == XMM4_REG  \
@@ -2378,6 +2386,7 @@ enum processor_type
   PROCESSOR_PANTHERLAKE,
   PROCESSOR_DIAMONDRAPIDS,
   PROCESSOR_NOVALAKE,
+  PROCESSOR_CORALRAPIDS,
   PROCESSOR_INTEL,
   PROCESSOR_LUJIAZUI,
   PROCESSOR_YONGFENG,
@@ -2519,6 +2528,8 @@ constexpr wide_int_bitmask PTA_NOVALAKE = PTA_PANTHERLAKE | PTA_PREFETCHI
   | PTA_AVX512VBMI | PTA_AVX512IFMA | PTA_AVX512VNNI | PTA_AVX512VBMI2
   | PTA_AVX512BITALG | PTA_AVX512VPOPCNTDQ | PTA_AVX512FP16 | PTA_AVX512BF16
   | PTA_AVX10_1 | PTA_AVX10_2 | PTA_APX_F | PTA_MOVRS | PTA_AVX10V1AUX;
+constexpr wide_int_bitmask PTA_CORALRAPIDS = PTA_DIAMONDRAPIDS
+  | PTA_AVX10VPMLDSABFLYDQ;
 
 constexpr wide_int_bitmask PTA_BDVER1 = PTA_64BIT | PTA_MMX | PTA_SSE
   | PTA_SSE2 | PTA_SSE3 | PTA_SSE4A | PTA_CX16 | PTA_POPCNT | PTA_LZCNT

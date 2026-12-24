@@ -211,12 +211,6 @@ range_op_handler::discriminator_fail (const vrange &r1,
   gcc_unreachable ();
 }
 
-static inline bool
-has_pointer_operand_p (const vrange &r1, const vrange &r2, const vrange &r3)
-{
-  return is_a <prange> (r1) || is_a <prange> (r2) || is_a <prange> (r3);
-}
-
 // Dispatch a call to fold_range based on the types of R, LH and RH.
 
 bool
@@ -741,15 +735,24 @@ range_operator::fold_range (irange &r, tree type,
     }
 
   // If both ranges are single pairs, fold directly into the result range.
-  // If the number of subranges grows too high, produce a summary result as the
-  // loop becomes exponential with little benefit.  See PR 103821.
-  if ((num_lh == 1 && num_rh == 1) || num_lh * num_rh > 12)
+  if (num_lh == 1 && num_rh == 1)
     {
       wi_fold_in_parts (r, type, lh.lower_bound (), lh.upper_bound (),
 			rh.lower_bound (), rh.upper_bound ());
       op1_op2_relation_effect (r, type, lh, rh, rel);
       update_bitmask (r, lh, rh);
       return true;
+    }
+
+  // If the number of subranges grows too high, produce a summary result as the
+  // loop becomes exponential with little benefit.  See PR 103821.
+  // Rather than using [MIN, MAX] for both pairs, drop each to a maximum of
+  // 3 subranges and try that.  See PR 128983.
+  if (num_lh * num_rh > 12)
+    {
+      int_range<3> new_lh = lh;
+      int_range<3> new_rh = rh;
+      return range_operator::fold_range (r, type, new_lh, new_rh, trio);
     }
 
   int_range_max tmp;
@@ -3530,16 +3533,21 @@ operator_cast::op1_range (irange &r, tree type,
   return true;
 }
 
-// VIEW_CONVERT_EXPR works like a cast between integral values.
-// If the number of bits are not the same, behaviour is undefined,
-// so cast behaviour still works.
+// VIEW_CONVERT_EXPR works like a cast between integral values
+// in some cases.
 
 bool
 operator_view::fold_range (irange &r, tree type,
 			   const irange &op1, const irange &op2,
 			   relation_trio rel) const
 {
-  return m_cast.fold_range (r, type, op1, op2, rel);
+  if (op1.undefined_p ())
+    return false;
+  unsigned lhs_prec = TYPE_PRECISION (type);
+  unsigned op1_prec = TYPE_PRECISION (op1.type ());
+  if (lhs_prec <= op1_prec || TREE_CODE (op1.type ()) == BOOLEAN_TYPE)
+    return m_cast.fold_range (r, type, op1, op2, rel);
+  return false;
 }
 
 bool
@@ -3547,14 +3555,27 @@ operator_view::fold_range (prange &r, tree type,
 			   const prange &op1, const prange &op2,
 			   relation_trio rel) const
 {
-  return m_cast.fold_range (r, type, op1, op2, rel);
+  if (op1.undefined_p ())
+    return false;
+  unsigned lhs_prec = TYPE_PRECISION (type);
+  unsigned op1_prec = TYPE_PRECISION (op1.type ());
+  if (lhs_prec <= op1_prec)
+    return m_cast.fold_range (r, type, op1, op2, rel);
+  return false;
 }
+
 bool
 operator_view::fold_range (irange &r, tree type,
 			   const prange &op1, const irange &op2,
 			   relation_trio rel) const
 {
-  return m_cast.fold_range (r, type, op1, op2, rel);
+  if (op1.undefined_p ())
+    return false;
+  unsigned lhs_prec = TYPE_PRECISION (type);
+  unsigned op1_prec = TYPE_PRECISION (op1.type ());
+  if (lhs_prec <= op1_prec)
+    return m_cast.fold_range (r, type, op1, op2, rel);
+  return false;
 }
 
 bool
@@ -3562,7 +3583,13 @@ operator_view::fold_range (prange &r, tree type,
 			   const irange &op1, const prange &op2,
 			   relation_trio rel) const
 {
-  return m_cast.fold_range (r, type, op1, op2, rel);
+  if (op1.undefined_p ())
+    return false;
+  unsigned lhs_prec = TYPE_PRECISION (type);
+  unsigned op1_prec = TYPE_PRECISION (op1.type ());
+  if (lhs_prec <= op1_prec)
+    return m_cast.fold_range (r, type, op1, op2, rel);
+  return false;
 }
 
 bool
@@ -3570,7 +3597,13 @@ operator_view::op1_range (irange &r, tree type,
 			  const irange &lhs, const irange &op2,
 			  relation_trio rel) const
 {
-  return m_cast.op1_range (r, type, lhs, op2, rel);
+  if (lhs.undefined_p ())
+    return false;
+  unsigned op1_prec = TYPE_PRECISION (type);
+  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
+  if (lhs_prec >= op1_prec)
+    return m_cast.op1_range (r, type, lhs, op2, rel);
+  return false;
 }
 
 bool
@@ -3578,7 +3611,13 @@ operator_view::op1_range (prange &r, tree type,
 			  const prange &lhs, const prange &op2,
 			  relation_trio rel) const
 {
-  return m_cast.op1_range (r, type, lhs, op2, rel);
+  if (lhs.undefined_p ())
+    return false;
+  unsigned op1_prec = TYPE_PRECISION (type);
+  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
+  if (lhs_prec >= op1_prec)
+    return m_cast.op1_range (r, type, lhs, op2, rel);
+  return false;
 }
 
 bool
@@ -3586,7 +3625,13 @@ operator_view::op1_range (irange &r, tree type,
 			  const prange &lhs, const irange &op2,
 			  relation_trio rel) const
 {
-  return m_cast.op1_range (r, type, lhs, op2, rel);
+  if (lhs.undefined_p ())
+    return false;
+  unsigned op1_prec = TYPE_PRECISION (type);
+  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
+  if (lhs_prec >= op1_prec)
+    return m_cast.op1_range (r, type, lhs, op2, rel);
+  return false;
 }
 
 bool
@@ -3594,14 +3639,25 @@ operator_view::op1_range (prange &r, tree type,
 			  const irange &lhs, const prange &op2,
 			  relation_trio rel) const
 {
-  return m_cast.op1_range (r, type, lhs, op2, rel);
+  if (lhs.undefined_p ())
+    return false;
+  unsigned op1_prec = TYPE_PRECISION (type);
+  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
+  if (lhs_prec >= op1_prec)
+    return m_cast.op1_range (r, type, lhs, op2, rel);
+  return false;
 }
 
 void
 operator_view::update_bitmask (irange &r, const irange &lh,
 			       const irange &rh) const
 {
-  m_cast.update_bitmask (r, lh, rh);
+  if (r.undefined_p () || lh.undefined_p ())
+    return;
+  unsigned r_prec = TYPE_PRECISION (r.type ());
+  unsigned lh_prec = TYPE_PRECISION (lh.type ());
+  if (r_prec <= lh_prec || TREE_CODE (lh.type ()) == BOOLEAN_TYPE)
+    m_cast.update_bitmask (r, lh, rh);
 }
 
 
@@ -3670,7 +3726,7 @@ operator_logical_and::op1_range (irange &r, tree type,
 
     case BRS_FALSE:
       // A FALSE result when op2 is TRUE, must have op1 FALSE.
-      if (!op2.contains_p (wi::zero (TYPE_PRECISION (op2.type ()))))
+      if (!op2.undefined_p () && !op2.contains_zero_p ())
 	{
 	  r = range_false (type);
 	  return true;

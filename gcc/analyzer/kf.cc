@@ -573,7 +573,7 @@ kf_free::impl_call_post (const call_details &cd) const
       {
 	/* If the ptr points to an underlying heap region, delete it,
 	   poisoning pointers.  */
-	const region *freed_reg = &ptr->get_base_region ();
+	const cluster_region *freed_reg = &ptr->get_cluster_region ();
 	region_model *model = cd.get_model ();
 	model->unbind_region_and_descendents (freed_reg, poison_kind::freed);
 	model->unset_dynamic_extents (freed_reg);
@@ -1047,6 +1047,22 @@ public:
   {
   }
 
+  message_detail
+  get_message_detail () const final override
+  {
+    switch (m_outcome)
+      {
+      case outcome::fd:
+	return message_detail::returning_minus_one;
+      case outcome::null_ptr:
+	return message_detail::returning_null;
+      case outcome::modif_tmpl:
+	return message_detail::none;
+      default:
+	gcc_unreachable ();
+      }
+  }
+
   bool
   update_model (region_model *model, const exploded_edge *,
 		region_model_context *ctxt) const final override
@@ -1105,6 +1121,22 @@ public:
   success (const call_details &cd, outcome oc)
     : success_call_info (cd), m_outcome (oc)
   {
+  }
+
+  message_detail
+  get_message_detail () const final override
+  {
+    switch (m_outcome)
+      {
+      case outcome::fd:
+	return message_detail::returning_non_negative;
+      case outcome::null_ptr:
+	return message_detail::returning_non_null;
+      case outcome::modif_tmpl:
+	return message_detail::none;
+      default:
+	gcc_unreachable ();
+      }
   }
 
   bool
@@ -1250,8 +1282,9 @@ kf_mktemp_family::check_placeholder (const call_details &cd,
   if (!concrete_from_symbolic (byte_offset, &ptr_byte_offset))
     return tristate::TS_UNKNOWN;
 
-  const region *base_reg = &sym_ptr.get_base_region ();
-  const svalue *base_sval = model->get_store_value (base_reg, cd.get_ctxt ());
+  const cluster_region *cluster_reg = &sym_ptr.get_cluster_region ();
+  const svalue *base_sval
+    = model->get_store_value (cluster_reg, cd.get_ctxt ());
 
   const constant_svalue *cst_sval = base_sval->dyn_cast_constant_svalue ();
   if (!cst_sval)
@@ -1403,7 +1436,7 @@ class putenv_of_auto_var
 public:
   putenv_of_auto_var (tree fndecl, const region *reg)
   : m_fndecl (fndecl), m_reg (reg),
-    m_var_decl (reg->get_base_region ()->maybe_get_decl ())
+    m_var_decl (reg->get_cluster_region ()->maybe_get_decl ())
   {
   }
 
@@ -1471,7 +1504,7 @@ public:
   void mark_interesting_stuff (interesting_t *interest) final override
   {
     if (!m_var_decl)
-      interest->add_region_creation (m_reg->get_base_region ());
+      interest->add_region_creation (m_reg->get_cluster_region ());
   }
 
 private:
@@ -1611,7 +1644,7 @@ public:
     const svalue *ptr_sval = cd.get_arg_svalue (0);
     const region *reg
       = model->deref_rvalue (ptr_sval, cd.get_arg_tree (0), ctxt);
-    model->get_store ()->mark_as_escaped (reg->get_base_region (),
+    model->get_store ()->mark_as_escaped (reg->get_cluster_region (),
 					  model->get_baseline_state ());
     memory_space mem_space = reg->get_memory_space ();
     switch (mem_space)
@@ -2800,7 +2833,7 @@ public:
 
   kf_strtok (region_model_manager &mgr)
   : m_private_reg (mgr.alloc_node_id (),
-		   mgr.get_root_region (),
+		   *mgr.get_private_region (),
 		   get_region_type (),
 		   "strtok buffer")
   {

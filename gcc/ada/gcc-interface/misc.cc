@@ -6,7 +6,7 @@
  *                                                                          *
  *                           C Implementation File                          *
  *                                                                          *
- *          Copyright (C) 1992-2026, Free Software Foundation, Inc.         *
+ *         Copyright (C) 1992-2026, Free Software Foundation, Inc.          *
  *                                                                          *
  * GNAT is free software;  you can  redistribute it  and/or modify it under *
  * terms of the  GNU General Public License as published  by the Free Soft- *
@@ -202,6 +202,12 @@ gnat_init_options_struct (struct gcc_options *opts)
      call the libm function rather than do it inline.  */
   opts->x_flag_errno_math = 0;
   opts->frontend_set_flag_errno_math = true;
+
+  /* Prevent -funsafe-math-optimizations from changing these settings
+     because they will be overridden by gnat_init_gcc_fp anyway.  */
+  opts->frontend_set_flag_signed_zeros = true;
+  opts->frontend_set_flag_trapping_math = true;
+  opts->frontend_set_flag_associative_math = true;
 }
 
 /* Initialize for option processing.  */

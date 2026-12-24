@@ -906,16 +906,20 @@ ao_ref_init_from_ptr_and_range (ao_ref *ref, tree ptr,
   ref->ref = NULL_TREE;
   if (TREE_CODE (ptr) == SSA_NAME)
     {
-      gimple *stmt = SSA_NAME_DEF_STMT (ptr);
-      if (gimple_assign_single_p (stmt)
+      auto *stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (ptr));
+      if (stmt
+		      && gimple_assign_single_p (stmt)
 	  && gimple_assign_rhs_code (stmt) == ADDR_EXPR)
 	ptr = gimple_assign_rhs1 (stmt);
-      else if (is_gimple_assign (stmt)
+      else if (stmt
 	       && gimple_assign_rhs_code (stmt) == POINTER_PLUS_EXPR
-	       && ptrdiff_tree_p (gimple_assign_rhs2 (stmt), &extra_offset))
+	       && ptrdiff_tree_p (gimple_assign_rhs2 (stmt), &t)
+	       && coeffs_in_range_p (t,
+				     -HOST_WIDE_INT_MAX / BITS_PER_UNIT,
+				     HOST_WIDE_INT_MAX / BITS_PER_UNIT))
 	{
 	  ptr = gimple_assign_rhs1 (stmt);
-	  extra_offset *= BITS_PER_UNIT;
+	  extra_offset = t * BITS_PER_UNIT;
 	}
     }
 
@@ -2885,6 +2889,7 @@ ref_maybe_used_by_call_p_1 (gcall *call, ao_ref *ref, bool tbaa_p)
       case IFN_MASK_LEN_STORE_LANES:
 	goto process_args;
       case IFN_MASK_LOAD:
+      case IFN_MASK_FF_HSSR_LOAD:
       case IFN_LEN_LOAD:
       case IFN_MASK_LEN_LOAD:
       case IFN_MASK_LOAD_LANES:
@@ -3058,18 +3063,18 @@ ref_maybe_used_by_call_p (gcall *call, ao_ref *ref, bool tbaa_p)
 bool
 ref_maybe_used_by_stmt_p (gimple *stmt, ao_ref *ref, bool tbaa_p)
 {
-  if (is_gimple_assign (stmt))
+  if (auto assign = dyn_cast<gassign *> (stmt))
     {
       tree rhs;
 
       /* All memory assign statements are single.  */
-      if (!gimple_assign_single_p (stmt))
+      if (!gimple_assign_single_p (assign))
 	return false;
 
-      rhs = gimple_assign_rhs1 (stmt);
+      rhs = gimple_assign_rhs1 (assign);
       if (is_gimple_reg (rhs)
 	  || is_gimple_min_invariant (rhs)
-	  || gimple_assign_rhs_code (stmt) == CONSTRUCTOR)
+	  || gimple_assign_rhs_code (assign) == CONSTRUCTOR)
 	return false;
 
       return refs_may_alias_p (rhs, ref, tbaa_p);
@@ -3335,6 +3340,15 @@ stmt_may_clobber_ref_p (gimple *stmt, tree ref, bool tbaa_p)
   return stmt_may_clobber_ref_p_1 (stmt, &r, tbaa_p);
 }
 
+/* Return true if the address of symbol N may differ from that of
+   TARGET.  */
+
+static bool
+distinct_alias_p (symtab_node *n, void *target)
+{
+  return n->equal_address_to ((symtab_node *) target) != 1;
+}
+
 /* Return true if store1 and store2 described by corresponding tuples
    <BASE, OFFSET, SIZE, MAX_SIZE> have the same size and store to the same
    address.  */
@@ -3403,6 +3417,21 @@ same_addr_size_stores_p (tree base1, poly_int64 offset1, poly_int64 size1,
   unsigned int obj_uid = DECL_PT_UID (obj);
   if (obj_uid != pt_uid)
     return false;
+
+  /* Points-to sets name the ultimate alias target in place of an alias.
+     Give up if the target is unresolved or an alias of it may bind to
+     another object, and use the size of the target below, since PTR may
+     point anywhere in it.  */
+  if (decl_in_symtab_p (obj))
+    if (symtab_node *node = symtab_node::get (obj))
+      {
+	symtab_node *target = node->ultimate_alias_target ();
+	if (target->alias
+	    || target->call_for_symbol_and_aliases (distinct_alias_p, target,
+						    true))
+	  return false;
+	obj = target->decl;
+      }
 
   /* Check that the object size is the same as the store size.  That ensures us
      that ptr points to the start of obj.  */

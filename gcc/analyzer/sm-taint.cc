@@ -1615,7 +1615,6 @@ index_can_be_out_of_bounds_p (const element_region *element_reg)
 
 void
 region_model::check_memory_range_for_taint (const symbolic::memory_range &mem_range,
-					    enum access_direction dir,
 					    region_model_context *ctxt) const
 {
   gcc_assert (ctxt);
@@ -1623,7 +1622,7 @@ region_model::check_memory_range_for_taint (const symbolic::memory_range &mem_ra
   LOG_SCOPE (ctxt->get_logger ());
 
   if (auto *reg = maybe_get_region_for_mem_range (mem_range, NULL_TREE))
-    check_region_for_taint (reg, dir, ctxt);
+    check_region_for_taint (reg, ctxt);
   else
     {
       /* If we can't get a region for mem_range, fallback to analyzing
@@ -1697,7 +1696,6 @@ region_model::check_memory_range_for_taint (const symbolic::memory_range &mem_ra
 
 void
 region_model::check_region_for_taint (const region *reg,
-				      enum access_direction dir,
 				      region_model_context *ctxt) const
 {
   gcc_assert (reg);
@@ -1762,16 +1760,32 @@ region_model::check_region_for_taint (const region *reg,
 	    gcc_assert (state);
 	    /* Handle implicit cast to sizetype.  */
 	    tree effective_type = offset->get_type ();
+	    const svalue *effective_offset = offset;
 	    if (const svalue *cast = offset->maybe_undo_cast ())
-	      if (cast->get_type ())
-		effective_type = cast->get_type ();
+	      {
+		effective_offset = cast;
+		if (cast->get_type ())
+		  effective_type = cast->get_type ();
+	      }
+	    /* Same-width casts can't be undone; recover the original
+	       type from the representative tree.  */
+	    tree arg = NULL_TREE;
+	    if (effective_offset->dyn_cast_svalue_from_bit_vector ())
+	      {
+		arg = get_representative_tree (effective_offset);
+		if (arg
+		    && INTEGRAL_TYPE_P (TREE_TYPE (arg))
+		    && effective_type
+		    && INTEGRAL_TYPE_P (effective_type)
+		    && (TYPE_PRECISION (TREE_TYPE (arg))
+			== TYPE_PRECISION (effective_type)))
+		  effective_type = TREE_TYPE (arg);
+	      }
 	    enum bounds b;
 	    if (taint_sm.get_taint (state, effective_type, &b))
 	      {
-		const svalue *effective_offset = offset;
-		if (const svalue *cast = offset->maybe_undo_cast ())
-		  effective_offset = cast;
-		tree arg = get_representative_tree (effective_offset);
+		if (!arg)
+		  arg = get_representative_tree (effective_offset);
 		ctxt->warn (std::make_unique<tainted_offset> (taint_sm, arg, b,
 							      offset));
 	      }

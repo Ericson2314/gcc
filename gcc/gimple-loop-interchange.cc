@@ -185,7 +185,7 @@ public:
   bool analyze_carried_vars (loop_cand *);
   bool analyze_lcssa_phis (void);
   bool can_interchange_p (loop_cand *);
-  void undo_simple_reduction (reduction_p, bitmap);
+  void undo_simple_reduction (reduction_p, tree, bitmap);
 
   /* The loop itself.  */
   class loop *m_loop;
@@ -355,13 +355,25 @@ loop_cand::can_interchange_p (loop_cand *iloop)
 
 	  tree lhs;
 	  /* Support loop invariant memory reference if it's only used once by
-	     inner loop.  */
+	     inner loop, but not a load of the location an inner loop
+	     reduction result is stored to: once the reduction is moved into
+	     the inner loop that location holds partial results, and the
+	     dependence of the load with the store is not checked, as for
+	     the load of the reduction's initial value.  */
 	  /* ???  How's this checking for invariantness?  */
 	  if (gimple_assign_single_p (stmt)
 	      && (lhs = gimple_assign_lhs (stmt)) != NULL_TREE
 	      && TREE_CODE (lhs) == SSA_NAME
 	      && single_use_in_loop (lhs, iloop->m_loop))
-	    continue;
+	    {
+	      reduction_p re;
+	      for (unsigned j = 0; iloop->m_reductions.iterate (j, &re); ++j)
+		if (re->fini_ref
+		    && operand_equal_p (gimple_assign_rhs1 (stmt),
+					re->fini_ref, 0))
+		  return false;
+	      continue;
+	    }
 
 	  return false;
 	}
@@ -422,7 +434,7 @@ loop_cand::classify_simple_reduction (reduction_p re)
       if (!bb || bb->loop_father != m_outer)
 	return;
 
-      if (!gimple_assign_load_p (producer))
+      if (!gimple_assign_load_p (producer) || !has_single_use (re->init))
 	return;
 
       re->init_ref = gimple_assign_rhs1 (producer);
@@ -862,13 +874,15 @@ find_deps_in_bb_for_stmt (gimple_seq *stmts, basic_block bb, gimple *consumer)
 
      loop:
        tmp = MEM_REF[idx];
-       new_var = !first_iteration ? tmp : 0.0;
+       new_var = COND ? tmp : 0.0;
 
-   so that the initial const is used in the first iteration of loop.  Also
-   record ssa variables for dead code elimination in DCE_SEEDS.  */
+   so that the initial const is used in the first iteration of loop.  COND
+   is false only in that iteration; the caller defines it.  Also record ssa
+   variables for dead code elimination in DCE_SEEDS.  */
 
 void
-loop_cand::undo_simple_reduction (reduction_p re, bitmap dce_seeds)
+loop_cand::undo_simple_reduction (reduction_p re, tree cond,
+				  bitmap dce_seeds)
 {
   gimple *stmt;
   gimple_stmt_iterator from, to = gsi_after_labels (m_loop->header);
@@ -890,16 +904,12 @@ loop_cand::undo_simple_reduction (reduction_p re, bitmap dce_seeds)
       /* Find all stmts on which expression "MEM_REF[idx]" depends.  */
       find_deps_in_bb_for_stmt (&stmts, gimple_bb (re->consumer), re->consumer);
       /* Because we generate new stmt loading from the MEM_REF to TMP.  */
-      tree cond, tmp = copy_ssa_name (re->var);
+      tree tmp = copy_ssa_name (re->var);
       stmt = gimple_build_assign (tmp, re->init_ref);
       gimple_seq_add_stmt_without_update (&stmts, stmt);
 
       /* Init new_var to MEM_REF or CONST depending on if it is the first
 	 iteration.  */
-      induction_p iv = m_inductions[0];
-      cond = make_ssa_name (boolean_type_node);
-      stmt = gimple_build_assign (cond, NE_EXPR, iv->var, iv->init_val);
-      gimple_seq_add_stmt_without_update (&stmts, stmt);
       new_var = copy_ssa_name (re->var);
       stmt = gimple_build_assign (new_var, COND_EXPR, cond, tmp, re->init);
       gimple_seq_add_stmt_without_update (&stmts, stmt);
@@ -1028,6 +1038,28 @@ tree_loop_interchange::valid_data_dependences (unsigned i_idx, unsigned o_idx,
       if (DDR_ARE_DEPENDENT (ddr) == chrec_known)
 	continue;
 
+      /* An unknown dependence is the self-dependence of a write in an
+	 outer loop.  Interchanging two loops inside the loop of the write
+	 does not reorder its executions.  When the outer loop of the pair
+	 contains the write, it is moved into the inner loop; this is valid
+	 if its constant stride in the outer loop is at least its size, so
+	 that no byte is accessed in two iterations of the outer loop.  */
+      if (DDR_ARE_DEPENDENT (ddr) == chrec_dont_know)
+	{
+	  data_reference_p dr = DDR_A (ddr);
+	  class loop *loop = gimple_bb (DR_STMT (dr))->loop_father;
+	  tree step = (*DR_ACCESS_STRIDE (dr))[o_idx];
+	  tree size = TYPE_SIZE_UNIT (TREE_TYPE (DR_REF (dr)));
+	  if (flow_loop_nested_p (loop, m_loop_nest[o_idx])
+	      || (loop == m_loop_nest[o_idx]
+		  && TREE_CODE (step) == INTEGER_CST
+		  && TREE_CODE (size) == INTEGER_CST
+		  && wi::geu_p (wi::abs (wi::to_wide (step)),
+				wi::to_wide (size))))
+	    continue;
+	  return false;
+	}
+
       for (unsigned j = 0; j < DDR_NUM_DIST_VECTS (ddr); ++j)
 	{
 	  lambda_vector dist_vect = DDR_DIST_VECT (ddr, j);
@@ -1064,7 +1096,7 @@ tree_loop_interchange::interchange_loops (loop_cand &iloop, loop_cand &oloop)
 {
   reduction_p re;
   gimple_stmt_iterator gsi;
-  tree i_niters, o_niters, var_after;
+  tree i_niters, o_niters, var_after, cond = NULL_TREE;
 
   /* Undo inner loop's simple reduction.  */
   for (unsigned i = 0; iloop.m_reductions.iterate (i, &re); ++i)
@@ -1072,8 +1104,10 @@ tree_loop_interchange::interchange_loops (loop_cand &iloop, loop_cand &oloop)
       {
 	if (re->producer)
 	  reset_debug_uses (re->producer);
+	else if (!cond)
+	  cond = make_ssa_name (boolean_type_node);
 
-	iloop.undo_simple_reduction (re, m_dce_seeds);
+	iloop.undo_simple_reduction (re, cond, m_dce_seeds);
       }
 
   /* Only need to reset debug uses for double reduction.  */
@@ -1119,6 +1153,16 @@ tree_loop_interchange::interchange_loops (loop_cand &iloop, loop_cand &oloop)
   create_canonical_iv (oloop.m_loop, oloop.m_exit,
 		       i_niters, &m_niters_iv_var, &var_after);
   bitmap_set_bit (m_dce_seeds, SSA_NAME_VERSION (var_after));
+  if (cond)
+    {
+      gimple *phi = SSA_NAME_DEF_STMT (m_niters_iv_var);
+      edge e = loop_preheader_edge (oloop.m_loop);
+      gimple *stmt = gimple_build_assign (cond, NE_EXPR, m_niters_iv_var,
+					  PHI_ARG_DEF_FROM_EDGE (phi, e));
+      gsi = gsi_after_labels (iloop.m_loop->header);
+      gsi_insert_before (&gsi, stmt, GSI_SAME_STMT);
+      m_niters_iv_var = NULL_TREE;
+    }
   create_canonical_iv (iloop.m_loop, iloop.m_exit,
 		       o_niters, NULL, &var_after);
   bitmap_set_bit (m_dce_seeds, SSA_NAME_VERSION (var_after));
@@ -1323,6 +1367,10 @@ compute_access_stride (class loop *&loop_nest, class loop *loop,
       else
 	return;
     }
+  else if (TREE_CODE (ref) == BIT_FIELD_REF)
+    /* We can't take address of bitfields.  Just use address of the
+       base, for analysis of the strides that shouldn't matter.  */
+    ref = TREE_OPERAND (ref, 0);
   tree scev_base = build_fold_addr_expr (ref);
   tree scev = analyze_scalar_evolution (loop, scev_base);
   if (chrec_contains_undetermined (scev))
@@ -1860,16 +1908,19 @@ tree_loop_interchange_compute_ddrs (vec<loop_p> loop_nest,
 {
   struct data_reference *a, *b;
   class loop *innermost = loop_nest.last ();
+  unsigned n = loop_nest.length ();
 
   for (unsigned i = 0; datarefs.iterate (i, &a); ++i)
     {
       bool a_outer_p = gimple_bb (DR_STMT (a))->loop_father != innermost;
-      for (unsigned j = i + 1; datarefs.iterate (j, &b); ++j)
+      for (unsigned j = DR_IS_WRITE (a) ? i : i + 1;
+	   datarefs.iterate (j, &b); ++j)
 	if (DR_IS_WRITE (a) || DR_IS_WRITE (b))
 	  {
 	    bool b_outer_p = gimple_bb (DR_STMT (b))->loop_father != innermost;
 	    /* Don't support multiple write references in outer loop.  */
-	    if (a_outer_p && b_outer_p && DR_IS_WRITE (a) && DR_IS_WRITE (b))
+	    if (a_outer_p && b_outer_p && DR_IS_WRITE (a) && DR_IS_WRITE (b)
+		&& a != b)
 	      return false;
 
 	    ddr_p ddr = initialize_data_dependence_relation (a, b, loop_nest);
@@ -1881,7 +1932,68 @@ tree_loop_interchange_compute_ddrs (vec<loop_p> loop_nest,
 	    if (DDR_ARE_DEPENDENT (ddr) == chrec_dont_know
 		|| (DDR_ARE_DEPENDENT (ddr) == NULL_TREE
 		    && DDR_NUM_DIR_VECTS (ddr) == 0))
-	      return false;
+	      {
+		/* Except for the self-dependence of a write in an outer loop,
+		   which valid_data_dependences checks for each loop pair.  */
+		if (a != b || !a_outer_p)
+		  return false;
+		DDR_ARE_DEPENDENT (ddr) = chrec_dont_know;
+		continue;
+	      }
+
+	    if (a == b)
+	      {
+		if (!a_outer_p)
+		  continue;
+
+		/* The distance vectors miss partial overlaps, so treat the
+		   self-dependence as unknown unless the access stride in
+		   every loop is a multiple of the access size.  */
+		tree size = TYPE_SIZE_UNIT (TREE_TYPE (DR_REF (a)));
+		for (tree step : *DR_ACCESS_STRIDE (a))
+		  if (!multiple_of_p (sizetype, step, size))
+		    DDR_ARE_DEPENDENT (ddr) = chrec_dont_know;
+
+		if (DDR_ARE_DEPENDENT (ddr) == chrec_dont_know
+		    || gimple_bb (DR_STMT (a))->loop_father != loop_nest[n - 2])
+		  continue;
+
+		/* The store of an inner loop reduction result.  The classic
+		   distance vectors leave out the loops the store is invariant
+		   in when they are inside the outermost loop it varies in, so
+		   add a unit vector for each loop the store is invariant in.
+		   After undo_simple_reduction the store executes in every
+		   iteration of the innermost loop, so a dependence carried by
+		   an outer loop can have any distance in it; add a copy of
+		   such a vector with distance -1 there.  */
+		for (unsigned p = 0; p < n - 1; ++p)
+		  {
+		    subscript *sub;
+		    unsigned k;
+		    FOR_EACH_VEC_ELT (DDR_SUBSCRIPTS (ddr), k, sub)
+		      if (evolution_part_in_loop_num (SUB_ACCESS_FN (sub, 0),
+						      loop_nest[p]->num))
+			break;
+		    if (k == DDR_NUM_SUBSCRIPTS (ddr))
+		      {
+			lambda_vector v = lambda_vector_new (n);
+			v[p] = 1;
+			DDR_DIST_VECTS (ddr).safe_push (v);
+		      }
+		  }
+
+		for (unsigned k = DDR_NUM_DIST_VECTS (ddr); k-- > 0;)
+		  {
+		    lambda_vector v = DDR_DIST_VECT (ddr, k);
+		    if (lambda_vector_zerop (v, n - 1))
+		      continue;
+		    lambda_vector w = lambda_vector_new (n);
+		    memcpy (w, v, (n - 1) * sizeof (*w));
+		    w[n - 1] = -1;
+		    DDR_DIST_VECTS (ddr).safe_push (w);
+		  }
+		continue;
+	      }
 
 	    /* If either data references is in outer loop of nest, we require
 	       no dependence here because the data reference need to be moved

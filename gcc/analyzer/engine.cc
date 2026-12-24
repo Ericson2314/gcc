@@ -328,7 +328,7 @@ public:
 			&& SSA_NAME_VAR (lhs) == SSA_NAME_VAR (m_var))
 		      {
 			if (logger)
-			  logger->log ("using location 0%lx from gassign",
+			  logger->log ("using location %wx from gassign",
 				       assign->location);
 			ploc.m_event_loc_info.m_loc = assign->location;
 			return;
@@ -386,7 +386,7 @@ public:
 		    if (useful_location_p (stmt->location))
 		      {
 			if (logger)
-			  logger->log ("using location 0x%lx from stmt",
+			  logger->log ("using location %wx from stmt",
 				       stmt->location);
 			ploc.m_event_loc_info.m_loc = stmt->location;
 			return;
@@ -1801,8 +1801,6 @@ interprocedural_return::add_events_to_path (checker_path *emission_path,
 bool
 interprocedural_return::try_to_rewind_data_flow (rewind_context &ctxt) const
 {
-  auto logger = ctxt.m_logger;
-
   tree lhs = gimple_call_lhs (&m_call_stmt);
   if (!lhs)
     return true;
@@ -1811,7 +1809,7 @@ interprocedural_return::try_to_rewind_data_flow (rewind_context &ctxt) const
   tree fndecl = src_enode_model.get_current_function ()->decl;
   tree fn_result = DECL_RESULT (fndecl);
 
-  ctxt.on_data_flow (DECL_RESULT (fndecl), lhs);
+  ctxt.on_data_flow (fn_result, lhs);
 
   return true;
 }
@@ -2002,7 +2000,7 @@ private:
 
     auto &cs = point.get_call_string ();
     auto cs_arr = std::make_unique<json::array> ();
-    for (int i = 0; i < cs.length (); ++i)
+    for (unsigned int i = 0; i < cs.length (); ++i)
       {
 	auto e = cs[i];
 	auto obj = std::make_unique<json::object> ();
@@ -2199,8 +2197,10 @@ strongly_connected_components::dump () const
   for (size_t i = 0; i < m_sg.m_nodes.length (); i++)
     {
       const per_node_data &v = m_per_node[i];
-      fprintf (stderr, "SN %lu: index: %i lowlink: %i on_stack: %i\n",
-	       i, v.m_id, v.m_lowlink, v.m_on_stack);
+      fprintf (stderr,
+	       "SN " HOST_SIZE_T_PRINT_UNSIGNED
+	       ": index: %i lowlink: %i on_stack: %i\n",
+	       (fmt_size_t) i, v.m_id, v.m_lowlink, v.m_on_stack);
     }
 }
 
@@ -3649,7 +3649,6 @@ exploded_graph::process_node (exploded_node *node)
 		 final enode in the function.  */
 	      if (logger)
 		{
-		  pretty_printer *pp = logger->get_printer ();
 		  logger->log
 		    ("would create function summary for %qE; state: ",
 		     point.get_fndecl ());
@@ -4429,9 +4428,8 @@ private:
 class enode_label : public range_label
 {
  public:
-  enode_label (const extrinsic_state &ext_state,
-	       exploded_node *enode)
-  : m_ext_state (ext_state), m_enode (enode) {}
+  enode_label (exploded_node *enode)
+  : m_enode (enode) {}
 
   label_text get_text (unsigned) const final override
   {
@@ -4439,7 +4437,6 @@ class enode_label : public range_label
   }
 
 private:
-  const extrinsic_state &m_ext_state;
   exploded_node *m_enode;
 };
 
@@ -4480,7 +4477,7 @@ exploded_graph::dump_exploded_nodes () const
 	  else
 	    richloc.add_range (loc,
 			       SHOW_RANGE_WITHOUT_CARET,
-			       new enode_label (m_ext_state, enode));
+			       new enode_label (enode));
 	}
       warning_at (&richloc, 0, "%i exploded nodes", m_nodes.length ());
 

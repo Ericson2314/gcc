@@ -136,6 +136,8 @@ enum iocall
   IOCALL_X_COMPLEX128_WRITE,
   IOCALL_X_ARRAY,
   IOCALL_X_ARRAY_WRITE,
+  IOCALL_X_ARRAY_SPAN,
+  IOCALL_X_ARRAY_SPAN_WRITE,
   IOCALL_X_DERIVED,
   IOCALL_OPEN,
   IOCALL_CLOSE,
@@ -164,6 +166,10 @@ static enum { READ, WRITE, IOLENGTH } last_dt;
    data transfer calls belonging to the same read/write/iolength.  */
 static GTY(()) tree dt_parm;
 static stmtblock_t *dt_post_end_block;
+
+/* Whether the data transfer statement being translated has
+   ASYNCHRONOUS='YES'.  Set by build_dt.  */
+static bool dt_async;
 
 static void
 gfc_build_st_parameter (enum ioparam_type ptype, tree *types)
@@ -413,6 +419,17 @@ gfc_build_io_library_fndecls (void)
 
   iocall[IOCALL_X_ARRAY_WRITE] = gfc_build_library_function_decl_with_spec (
 	get_identifier (PREFIX("transfer_array_write")), ". w r . . ",
+	void_type_node, 4, dt_parm_type, pvoid_type_node,
+	integer_type_node, gfc_charlen_type_node);
+
+  iocall[IOCALL_X_ARRAY_SPAN] = gfc_build_library_function_decl_with_spec (
+	get_identifier (PREFIX("transfer_array_span")), ". w w . . ",
+	void_type_node, 4, dt_parm_type, pvoid_type_node,
+	integer_type_node, gfc_charlen_type_node);
+
+  iocall[IOCALL_X_ARRAY_SPAN_WRITE]
+    = gfc_build_library_function_decl_with_spec (
+	get_identifier (PREFIX("transfer_array_span_write")), ". w r . . ",
 	void_type_node, 4, dt_parm_type, pvoid_type_node,
 	integer_type_node, gfc_charlen_type_node);
 
@@ -1883,6 +1900,7 @@ build_dt (tree function, gfc_code * code)
 
   set_error_locus (&block, var, &code->loc);
 
+  dt_async = false;
   if (last_dt == IOLENGTH)
     {
       gfc_inquire *inq;
@@ -1945,8 +1963,15 @@ build_dt (tree function, gfc_code * code)
 	mask |= set_parameter_value (&block, var, IOPARM_dt_pos, dt->pos);
 
       if (dt->asynchronous)
-	mask |= set_string (&block, &post_block, var,
-			    IOPARM_dt_asynchronous, dt->asynchronous);
+	{
+	  mask |= set_string (&block, &post_block, var,
+			      IOPARM_dt_asynchronous, dt->asynchronous);
+	  /* Resolution allows only constant "YES" or "NO".  */
+	  dt_async = (dt->asynchronous->expr_type == EXPR_CONSTANT
+		      && gfc_wide_strncasecmp
+			   (dt->asynchronous->value.character.string,
+			    "yes", 3) == 0);
+	}
 
       if (dt->blank)
 	mask |= set_string (&block, &post_block, var, IOPARM_dt_blank,
@@ -2261,7 +2286,8 @@ transfer_array_component (tree expr, gfc_component * cm, locus * where)
    that the procedure interface has been checked during resolution.  */
 
 static tree
-get_dtio_proc (gfc_typespec * ts, gfc_code * code, gfc_symbol **dtio_sub)
+get_dtio_proc (gfc_typespec * ts, gfc_code * code, gfc_symbol **dtio_sub,
+	       tree vptr)
 {
   gfc_symbol *derived;
   bool formatted = false;
@@ -2281,17 +2307,21 @@ get_dtio_proc (gfc_typespec * ts, gfc_code * code, gfc_symbol **dtio_sub)
   if (ts->type == BT_CLASS && tb_io_st)
     {
       // polymorphic DTIO call  (based on the dynamic type)
-      gfc_se se;
-      gfc_expr *expr = gfc_find_and_cut_at_last_class_ref (code->expr1);
-      gfc_add_vptr_component (expr);
-      gfc_add_component_ref (expr,
-			     tb_io_st->n.tb->u.generic->specific_st->name);
+      tree name, vtab, field;
+
       *dtio_sub = tb_io_st->n.tb->u.generic->specific->u.specific->n.sym;
-      gfc_init_se (&se, NULL);
-      se.want_pointer = 1;
-      gfc_conv_expr (&se, expr);
-      gfc_free_expr (expr);
-      return se.expr;
+
+      /* Get the location from the vtable of the dynamic type.  */
+      gcc_assert (vptr != NULL_TREE);
+      name = get_identifier (tb_io_st->n.tb->u.generic->specific_st->name);
+      vtab = build_fold_indirect_ref_loc (input_location, vptr);
+      for (field = TYPE_FIELDS (TREE_TYPE (vtab)); field;
+	   field = DECL_CHAIN (field))
+	if (DECL_NAME (field) == name)
+	  break;
+      gcc_assert (field);
+      return fold_build3_loc (input_location, COMPONENT_REF,
+			      TREE_TYPE (field), vtab, field, NULL_TREE);
     }
   else
     {
@@ -2469,7 +2499,7 @@ transfer_expr (gfc_se * se, gfc_typespec * ts, tree addr_expr,
 	    derived = ts->u.derived->components->ts.u.derived;
 
 	  if (derived->attr.has_dtio_procs)
-	    arg2 = get_dtio_proc (ts, code, &dtio_sub);
+	    arg2 = get_dtio_proc (ts, code, &dtio_sub, vptr);
 
 	  if ((dtio_sub != NULL) && (last_dt != IOLENGTH))
 	    {
@@ -2574,7 +2604,8 @@ transfer_expr (gfc_se * se, gfc_typespec * ts, tree addr_expr,
    array should be of one of the intrinsic types.  */
 
 static void
-transfer_array_desc (gfc_se * se, gfc_typespec * ts, tree addr_expr)
+transfer_array_desc (gfc_se * se, gfc_typespec * ts, tree addr_expr,
+		     bool span)
 {
   tree tmp, charlen_arg, kind_arg, io_call;
 
@@ -2587,9 +2618,9 @@ transfer_array_desc (gfc_se * se, gfc_typespec * ts, tree addr_expr)
 
   tmp = gfc_build_addr_expr (NULL_TREE, dt_parm);
   if (last_dt == READ)
-    io_call = iocall[IOCALL_X_ARRAY];
+    io_call = iocall[span ? IOCALL_X_ARRAY_SPAN : IOCALL_X_ARRAY];
   else
-    io_call = iocall[IOCALL_X_ARRAY_WRITE];
+    io_call = iocall[span ? IOCALL_X_ARRAY_SPAN_WRITE : IOCALL_X_ARRAY_WRITE];
 
   tmp = build_call_expr_loc (UNKNOWN_LOCATION,
 			 io_call, 4,
@@ -2613,6 +2644,9 @@ gfc_trans_transfer (gfc_code * code)
   tree tmp;
   tree vptr;
   int n;
+  bool span_array = false;
+  gfc_component *comp = NULL;
+  int abi_kind;
 
   gfc_start_block (&block);
   gfc_init_block (&body);
@@ -2626,8 +2660,23 @@ gfc_trans_transfer (gfc_code * code)
       /* Transfer a scalar value.  */
       if (expr->ts.type == BT_CLASS)
 	{
+	  gfc_expr *e = expr;
+
+	  /* Mark an allocatable function result to be finalized
+	     after the transfer.  */
+	  while (e->expr_type == EXPR_OP
+		 && e->value.op.op == INTRINSIC_PARENTHESES)
+	    e = e->value.op.op1;
+	  if (gfc_is_alloc_class_scalar_function (e))
+	    e->must_finalize = 1;
+
 	  se.want_pointer = 1;
 	  gfc_conv_expr (&se, expr);
+
+	  /* A function result is returned by value.  */
+	  if (!POINTER_TYPE_P (TREE_TYPE (se.expr)))
+	    se.expr = gfc_build_addr_expr (NULL_TREE,
+					   gfc_evaluate_now (se.expr, &se.pre));
 	  vptr = gfc_get_vptr_from_expr (se.expr);
 	}
       else
@@ -2644,10 +2693,45 @@ gfc_trans_transfer (gfc_code * code)
 	 scalarize the transfer.  */
       if (expr->ref && !gfc_is_proc_ptr_comp (expr))
 	{
-	  for (ref = expr->ref; ref && ref->type != REF_ARRAY;
-	    ref = ref->next);
+	  /* The reference that gives the item its rank.  Element references
+	     before it, as in a(i)%p or a(i)%p(:,k), only select the parent
+	     and do not prevent passing the descriptor.  */
+	  bool elem = false;
+	  for (ref = expr->ref; ref; ref = ref->next)
+	    if (ref->type == REF_COMPONENT)
+	      comp = ref->u.c.component;
+	    else if (ref->type == REF_ARRAY)
+	      {
+		if (ref->u.ar.type != AR_ELEMENT)
+		  break;
+		elem = true;
+	      }
 	  gcc_assert (ref && ref->type == REF_ARRAY);
+	  /* The scalarizer emits the bounds checks of the element
+	     references.  */
+	  if (elem && (gfc_option.rtcheck & GFC_RTCHECK_BOUNDS))
+	    goto scalarize;
 	}
+
+      /* A pointer array, or a section of a pointer component, may have a
+	 span other than its element size.  Numeric and logical ones go to
+	 the transfer functions that use the span.  The others are
+	 scalarized, and so are the REAL and COMPLEX kinds whose scalar
+	 transfer functions link libquadmath in.  */
+      span_array = (expr->ts.type != BT_CLASS
+		    && expr->expr_type == EXPR_VARIABLE
+		    && (gfc_expr_attr (expr).pointer
+			|| (comp
+			    ? comp->attr.pointer
+			    : (expr->symtree->n.sym->attr.pointer
+			       && gfc_expr_attr (expr).target))));
+      abi_kind = gfc_type_abi_kind (&expr->ts);
+      if (span_array
+	  && ((!gfc_numeric_ts (&expr->ts) && expr->ts.type != BT_LOGICAL)
+	      || ((expr->ts.type == BT_REAL || expr->ts.type == BT_COMPLEX)
+		  && ((gfc_real16_is_float128 && abi_kind == 16)
+		      || abi_kind == 17))))
+	goto scalarize;
 
       /* These expressions don't always have the dtype element length set
 	 correctly, rendering them useless for array transfer.  */
@@ -2655,10 +2739,7 @@ gfc_trans_transfer (gfc_code * code)
 	 && expr->expr_type == EXPR_VARIABLE
 	 && ((expr->symtree->n.sym->ts.type == BT_DERIVED && expr->ts.deferred)
 	     || (expr->symtree->n.sym->assoc
-		 && expr->symtree->n.sym->assoc->variable)
-	     || gfc_expr_attr (expr).pointer
-	     || (expr->symtree->n.sym->attr.pointer
-		 && gfc_expr_attr (expr).target)))
+		 && expr->symtree->n.sym->assoc->variable)))
 	goto scalarize;
 
       if (gfc_expr_attr (expr).pdt_string)
@@ -2703,6 +2784,11 @@ gfc_trans_transfer (gfc_code * code)
 		  }
 	    }
 
+	  /* The temporary would be copied back and freed while the
+	     asynchronous transfer still uses it.  */
+	  if (seen_vector && dt_async)
+	    goto scalarize;
+
 	  if (seen_vector && last_dt == READ)
 	    {
 	      /* Create a temp, read to that and copy it back.  */
@@ -2716,7 +2802,7 @@ gfc_trans_transfer (gfc_code * code)
 	      tmp = gfc_build_addr_expr (NULL_TREE, se.expr);
 	    }
 
-	  transfer_array_desc (&se, &expr->ts, tmp);
+	  transfer_array_desc (&se, &expr->ts, tmp, span_array);
 	  goto finish_block_label;
 	}
 
@@ -2737,10 +2823,19 @@ scalarize:
       gfc_copy_loopinfo_to_se (&se, &loop);
       se.ss = ss;
 
-      gfc_conv_expr_reference (&se, expr);
+      /* Pass the address of the class element itself.  */
+      if (expr->ts.type == BT_CLASS && expr->expr_type != EXPR_VARIABLE)
+	{
+	  gfc_conv_expr (&se, expr);
+	  se.expr = gfc_build_addr_expr (NULL_TREE, se.expr);
+	}
+      else
+	gfc_conv_expr_reference (&se, expr);
 
       if (expr->ts.type == BT_CLASS)
-	vptr = gfc_get_vptr_from_expr (ss->info->data.array.descriptor);
+	vptr = gfc_get_vptr_from_expr (ss->info->class_container
+				       ? ss->info->class_container
+				       : ss->info->data.array.descriptor);
       else
 	vptr = NULL_TREE;
       transfer_expr (&se, &expr->ts, se.expr, code, vptr);

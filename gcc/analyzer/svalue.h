@@ -167,7 +167,8 @@ public:
      per-type and thus it's meaningless for them to "have state".  */
   virtual bool can_have_associated_state_p () const { return true; }
 
-  const region *maybe_get_deref_base_region () const;
+  const cluster_region *
+  maybe_get_deref_cluster_region () const;
 
   bool maybe_print_for_user (pretty_printer *pp,
 			     const region_model &model,
@@ -270,8 +271,8 @@ public:
   const symbolic::pointer &
   get_symbolic_pointer () const { return m_ptr; }
 
-  const region &
-  get_base_region () const { return m_ptr.get_base_region (); }
+  const cluster_region &
+  get_cluster_region () const { return m_ptr.get_cluster_region (); }
 
   const symbolic_byte_offset &
   get_byte_offset () const { return m_ptr.get_byte_offset (); }
@@ -589,7 +590,7 @@ is_a_helper <const setjmp_svalue *>::test (const svalue *sval)
 namespace ana {
 
 /* Concrete subclass of svalue representing the initial value of a
-   specific base region.
+   specific cluster_region.
 
    This represents the initial value at the start of the analysis path,
    as opposed to the first time the region is accessed during the path.
@@ -597,12 +598,14 @@ namespace ana {
    unmodelled globals become implicitly "unknown" rathen than "initial".
 
   Consolidation/canonicalization:
-  - the region must be a "base region".  */
+  - the region must be a cluster_region.  */
 
 class initial_svalue : public svalue
 {
 public:
-  initial_svalue (symbolic::node::id_t id, tree type, const region *reg);
+  initial_svalue (symbolic::node::id_t id,
+		  tree type,
+		  const cluster_region &cluster_reg);
 
   enum svalue_kind get_kind () const final override { return SK_INITIAL; }
   const initial_svalue *
@@ -629,10 +632,10 @@ public:
 
   bool initial_value_of_param_p () const;
 
-  const region *get_region () const { return m_reg; }
+  const cluster_region *get_region () const { return &m_cluster_reg; }
 
  private:
-  const region *m_reg;
+  const cluster_region &m_cluster_reg;
 };
 
 } // namespace ana

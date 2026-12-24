@@ -1,3 +1,36 @@
+2026-12-07  James LeBlanc  <jpl.algol68@gmail.com>
+
+	* ga68-coding-guidelines.texi (Conditional clauses): Example
+	expanded.
+
+2026-12-06  Jose E. Marchesi  <jemarch@gnu.org>
+
+	* ga68.texi (Extended complex operators): Renamed to not case
+	Complex.
+	(Extended real operators): fix typo inifinities.
+	(Extended prelude): Add Extended complex operators to menu.
+
+2026-12-04  jpl  <jpl.algol68@gmail.com>
+
+	* ga68.texi (Extended real operators): New section.
+	(Extended Complex operators): Likewise.
+
+2026-12-03  Iain Buclaw  <ibuclaw@gdcproject.org>
+
+	* a68-low-holes.cc (a68_wrap_formal_proc_hole): Handle lowering
+	one-dimensional row modes for C formal holes.
+	* a68-moids-misc.cc (is_one_dimensional_row): New function.
+	(a68_is_c_mode): Accept one-dimensional rows of C compatible modes in
+	formal hole parameters and yielded values.
+	* ga68.texi (Communicating with C): Document C representations for
+	string and one-dimensional row parameters and yielded rows.
+
+2026-11-19  Jose E. Marchesi  <jemarch@gnu.org>
+
+	PR algol68/128797
+	* a68-parser-taxes.cc (check_operator_dec): Fix check for proper
+	number of operator arguments.
+
 2026-11-08  Jose E. Marchesi  <jemarch@gnu.org>
 
 	* a68-parser-prelude.cc (gnu_moids): New function.

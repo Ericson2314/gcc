@@ -856,10 +856,7 @@
 	   (match_operand:SI 2 "register_operand" "Ucj")]
 	  SME_READ_HV))]
   "TARGET_STREAMING_SME2"
-  {
-    operands[3] = GEN_INT (<vector_count> - 1);
-    return "mova\t%0, za%1<hv>.<Vetype>[%w2, 0:%3]";
-  }
+  "mova\t%0, za%1<hv>.<Vetype>[%w2, 0:%[SME_VG_END:0]]"
 )
 
 (define_insn "*aarch64_sme_<optab><mode><mode>_plus"
@@ -875,10 +872,7 @@
   "TARGET_STREAMING_SME2
    && UINTVAL (operands[3]) % <vector_count> == 0
    && UINTVAL (operands[3]) < 128 / <elem_bits>"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[3]) + <vector_count> - 1);
-    return "mova\t%0, za%1<hv>.<Vetype>[%w2, %3:%4]";
-  }
+  "mova\t%0, za%1<hv>.<Vetype>[%w2, %3:%[SME_VG_END:0,3]]"
 )
 
 (define_insn "@aarch64_sme_<optab><mode><mode>"
@@ -899,10 +893,7 @@
 	   (const_int 1)]
 	  SME_READZ_HV))]
   "TARGET_STREAMING_SME2p1"
-  {
-    operands[3] = GEN_INT (<vector_count> - 1);
-    return "movaz\t%0, za%1<hv>.<Vetype>[%w2, 0:%3]";
-  }
+  "movaz\t%0, za%1<hv>.<Vetype>[%w2, 0:%[SME_VG_END:0]]"
 )
 
 (define_insn "*aarch64_sme_<optab><mode><mode>_plus"
@@ -929,10 +920,7 @@
   "TARGET_STREAMING_SME2p1
    && UINTVAL (operands[3]) % <vector_count> == 0
    && UINTVAL (operands[3]) < 128 / <elem_bits>"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[3]) + <vector_count> - 1);
-    return "movaz\t%0, za%1<hv>.<Vetype>[%w2, %3:%4]";
-  }
+  "movaz\t%0, za%1<hv>.<Vetype>[%w2, %3:%[SME_VG_END:0,3]]"
 )
 
 (define_insn "@aarch64_sme_read<mode>"
@@ -1008,10 +996,7 @@
 	   (match_operand:SVE_FULLx24 2 "aligned_register_operand" "Uw<vector_count>")]
 	  SME_WRITE_HV))]
   "TARGET_STREAMING_SME2"
-  {
-    operands[3] = GEN_INT (<vector_count> - 1);
-    return "mova\tza%0<hv>.<Vetype>[%w1, 0:%3], %2";
-  }
+  "mova\tza%0<hv>.<Vetype>[%w1, 0:%[SME_VG_END:2]], %2"
 )
 
 (define_insn "*aarch64_sme_<optab><mode><mode>_plus"
@@ -1028,10 +1013,7 @@
   "TARGET_STREAMING_SME2
    && UINTVAL (operands[2]) % <vector_count> == 0
    && UINTVAL (operands[2]) < 128 / <elem_bits>"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[2]) + <vector_count> - 1);
-    return "mova\tza%0<hv>.<Vetype>[%w1, %2:%4], %3";
-  }
+  "mova\tza%0<hv>.<Vetype>[%w1, %2:%[SME_VG_END:3,2]], %3"
 )
 
 (define_insn "@aarch64_sme_write<mode>"
@@ -1147,10 +1129,7 @@
 		    (match_operand:SI 1 "const_<za32_offset_range>_operand"))]
 	  UNSPEC_SME_ZERO_SLICES))]
   "TARGET_STREAMING_SME2p1"
-  {
-    operands[2] = GEN_INT (INTVAL (operands[1]) + <za32_last_offset>);
-    return "zero\tza.d[%w0, %1:%2<vg_modifier>]";
-  }
+  "zero\tza.d[%w0, %1:%[SME_RANGE_END<za32_last_offset>:1]<vg_modifier>]"
 )
 
 (define_insn "aarch64_sme_zero_zt0"
@@ -1509,10 +1488,7 @@
 	   (match_operand:SVE_FULL_BHI 3 "register_operand" "x")]
 	  SME_INT_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + <za32_last_offset>);
-    return "<optab><za32_long>\tza.s[%w0, %1:%4], %2.<SVE_FULL_BHI:Vetype>, %3.<SVE_FULL_BHI:Vetype>";
-  }
+  "<optab><za32_long>\tza.s[%w0, %1:%[SME_RANGE_END<za32_last_offset>:1]], %2.<SVE_FULL_BHI:Vetype>, %3.<SVE_FULL_BHI:Vetype>"
 )
 
 (define_insn "@aarch64_sme_<optab><VNx4SI_ONLY:mode><SME_ZA_BHIx24:mode>"
@@ -1539,10 +1515,7 @@
 	   (match_operand:SME_ZA_BHIx24 3 "aligned_register_operand" "Uw<vector_count>")]
 	  SME_INT_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + <za32_last_offset>);
-    return "<optab><za32_long>\tza.s[%w0, %1:%4, vgx<vector_count>], %2, %3";
-  }
+  "<optab><za32_long>\tza.s[%w0, %1:%[SME_RANGE_END<za32_last_offset>:1], vgx<vector_count>], %2, %3"
 )
 
 (define_insn "@aarch64_sme_single_<optab><VNx4SI_ONLY:mode><SME_ZA_BHIx24:mode>"
@@ -1571,10 +1544,7 @@
 	     (match_operand:<SME_ZA_BHIx24:VSINGLE> 3 "register_operand" "x"))]
 	  SME_INT_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + <za32_last_offset>);
-    return "<optab><za32_long>\tza.s[%w0, %1:%4, vgx<vector_count>], %2, %3.<SME_ZA_BHIx24:Vetype>";
-  }
+  "<optab><za32_long>\tza.s[%w0, %1:%[SME_RANGE_END<za32_last_offset>:1], vgx<vector_count>], %2, %3.<SME_ZA_BHIx24:Vetype>"
 )
 
 (define_insn "@aarch64_sme_lane_<optab><VNx4SI_ONLY:mode><SME_ZA_BHIx124:mode>"
@@ -1607,10 +1577,7 @@
 	     UNSPEC_SVE_LANE_SELECT)]
 	  SME_INT_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2"
-  {
-    operands[5] = GEN_INT (INTVAL (operands[1]) + <za32_last_offset>);
-    return "<optab><za32_long>\tza.s[%w0, %1:%5<vg_modifier>], %2<z_suffix>, %3.<SME_ZA_BHIx124:Vetype>[%4]";
-  }
+  "<optab><za32_long>\tza.s[%w0, %1:%[SME_RANGE_END<za32_last_offset>:1]<vg_modifier>], %2<z_suffix>, %3.<SME_ZA_BHIx124:Vetype>[%4]"
 )
 
 (define_insn "@aarch64_sme_<optab><VNx2DI_ONLY:mode><VNx8HI_ONLY:mode>"
@@ -1637,10 +1604,7 @@
 	   (match_operand:VNx8HI_ONLY 3 "register_operand" "x")]
 	  SME_INT_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2 && TARGET_SME_I16I64"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 3);
-    return "<optab>ll\tza.d[%w0, %1:%4], %2.h, %3.h";
-  }
+  "<optab>ll\tza.d[%w0, %1:%[SME_RANGE_END3:1]], %2.h, %3.h"
 )
 
 (define_insn "@aarch64_sme_<optab><VNx2DI_ONLY:mode><SME_ZA_HIx24:mode>"
@@ -1667,10 +1631,7 @@
 	   (match_operand:SME_ZA_HIx24 3 "aligned_register_operand" "Uw<vector_count>")]
 	  SME_INT_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2 && TARGET_SME_I16I64"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 3);
-    return "<optab>ll\tza.d[%w0, %1:%4, vgx<vector_count>], %2, %3";
-  }
+  "<optab>ll\tza.d[%w0, %1:%[SME_RANGE_END3:1], vgx<vector_count>], %2, %3"
 )
 
 (define_insn "@aarch64_sme_single_<optab><VNx2DI_ONLY:mode><SME_ZA_HIx24:mode>"
@@ -1699,10 +1660,7 @@
 	     (match_operand:<SME_ZA_HIx24:VSINGLE> 3 "register_operand" "x"))]
 	  SME_INT_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2 && TARGET_SME_I16I64"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 3);
-    return "<optab>ll\tza.d[%w0, %1:%4, vgx<vector_count>], %2, %3.h";
-  }
+  "<optab>ll\tza.d[%w0, %1:%[SME_RANGE_END3:1], vgx<vector_count>], %2, %3.h"
 )
 
 (define_insn "@aarch64_sme_lane_<optab><VNx2DI_ONLY:mode><SME_ZA_HIx124:mode>"
@@ -1735,10 +1693,7 @@
 	     UNSPEC_SVE_LANE_SELECT)]
 	  SME_INT_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2 && TARGET_SME_I16I64"
-  {
-    operands[5] = GEN_INT (INTVAL (operands[1]) + 3);
-    return "<optab>ll\tza.d[%w0, %1:%5<vg_modifier>], %2<z_suffix>, %3.h[%4]";
-  }
+  "<optab>ll\tza.d[%w0, %1:%[SME_RANGE_END3:1]<vg_modifier>], %2<z_suffix>, %3.h[%4]"
 )
 
 ;; -------------------------------------------------------------------------
@@ -2443,10 +2398,7 @@
 	   (match_operand:SVE_FULL_HF 3 "register_operand" "x")]
 	  SME_FP_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 1);
-    return "<b><optab>l\tza.s[%w0, %1:%4], %2.h, %3.h";
-  }
+  "<b><optab>l\tza.s[%w0, %1:%[SME_RANGE_END1:1]], %2.h, %3.h"
 )
 
 (define_insn "@aarch64_sme_<optab><VNx4SI_ONLY:mode><SME_ZA_HFx24:mode>"
@@ -2473,10 +2425,7 @@
 	   (match_operand:SME_ZA_HFx24 3 "aligned_register_operand" "Uw<vector_count>")]
 	  SME_FP_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 1);
-    return "<b><optab>l\tza.s[%w0, %1:%4, vgx<vector_count>], %2, %3";
-  }
+  "<b><optab>l\tza.s[%w0, %1:%[SME_RANGE_END1:1], vgx<vector_count>], %2, %3"
 )
 
 (define_insn "@aarch64_sme_single_<optab><VNx4SI_ONLY:mode><SME_ZA_HFx24:mode>"
@@ -2505,10 +2454,7 @@
 	     (match_operand:<SME_ZA_HFx24:VSINGLE> 3 "register_operand" "x"))]
 	  SME_FP_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 1);
-    return "<b><optab>l\tza.s[%w0, %1:%4, vgx<vector_count>], %2, %3.h";
-  }
+  "<b><optab>l\tza.s[%w0, %1:%[SME_RANGE_END1:1], vgx<vector_count>], %2, %3.h"
 )
 
 (define_insn "@aarch64_sme_lane_<optab><VNx4SI_ONLY:mode><SME_ZA_HFx124:mode>"
@@ -2541,10 +2487,7 @@
 	     UNSPEC_SVE_LANE_SELECT)]
 	  SME_FP_TERNARY_SLICE))]
   "TARGET_STREAMING_SME2"
-  {
-    operands[5] = GEN_INT (INTVAL (operands[1]) + 1);
-    return "<b><optab>l\tza.s[%w0, %1:%5<vg_modifier>], %2<z_suffix>, %3.h[%4]";
-  }
+  "<b><optab>l\tza.s[%w0, %1:%[SME_RANGE_END1:1]<vg_modifier>], %2<z_suffix>, %3.h[%4]"
 )
 
 ;; svmla_za16[_mf8]_vg2x2_fpm, svmla_za16[_mf8]_vg2x4_fpm
@@ -2576,10 +2519,7 @@
 	   (reg:DI FPM_REGNUM)]
 	  SME_FP8_TERNARY_SLICE))]
   "TARGET_STREAMING_SME_F8F16"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 1);
-    return "<optab>\tza.h[%w0, %1:%4, vgx<vector_count>], %2, %3";
-  }
+  "<optab>\tza.h[%w0, %1:%[SME_RANGE_END1:1], vgx<vector_count>], %2, %3"
 )
 
 ;; svmla_za32[_mf8]_vg4x2_fpm, svmla_za32[_mf8]_vg4x4_fpm (slice variable + offset)
@@ -2595,10 +2535,7 @@
 	   (reg:DI FPM_REGNUM)]
 	  SME_FP8_TERNARY_SLICE))]
   "TARGET_STREAMING_SME_F8F32"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 3);
-    return "<optab>l\tza.s[%w0, %1:%4, vgx<vector_count>], %2, %3";
-  }
+  "<optab>l\tza.s[%w0, %1:%[SME_RANGE_END3:1], vgx<vector_count>], %2, %3"
 )
 
 ;; svmla_za16[_mf8]_vg2x1_fpm, svmla_za32[_mf8]_vg4x1_fpm
@@ -2629,10 +2566,7 @@
 	   (reg:DI FPM_REGNUM)]
 	  SME_FP8_TERNARY_SLICE))]
   "TARGET_STREAMING_SME_F8F16"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 1);
-    return "<optab>\tza.h[%w0, %1:%4<vg_modifier>], %2.b, %3.b";
-  }
+  "<optab>\tza.h[%w0, %1:%[SME_RANGE_END1:1]<vg_modifier>], %2.b, %3.b"
 )
 
 ;; svmla_za32[_mf8]_vg4x1_fpm (slice variable + offset)
@@ -2648,10 +2582,7 @@
 	   (reg:DI FPM_REGNUM)]
 	  SME_FP8_TERNARY_SLICE))]
   "TARGET_STREAMING_SME_F8F32"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 3);
-    return "<optab>l\tza.s[%w0, %1:%4<vg_modifier>], %2.b, %3.b";
-  }
+  "<optab>l\tza.s[%w0, %1:%[SME_RANGE_END3:1]<vg_modifier>], %2.b, %3.b"
 )
 
 ;; svmla[_single]_za16[_mf8]_vg2x2_fpm, svmla[_single]_za16[_mf8]_vg2x4_fpm,
@@ -2685,10 +2616,7 @@
 	   (reg:DI FPM_REGNUM)]
 	  SME_FP8_TERNARY_SLICE))]
   "TARGET_STREAMING_SME_F8F16"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 1);
-    return "<optab>\tza.h[%w0, %1:%4, vgx<vector_count>], %2, %3.b";
-  }
+  "<optab>\tza.h[%w0, %1:%[SME_RANGE_END1:1], vgx<vector_count>], %2, %3.b"
 )
 
 ;; svmla[_single]_za32[_mf8]_vg4x2_fpm, svmla[_single]_za32[_mf8]_vg4x4_fpm (slice variable + offset)
@@ -2705,10 +2633,7 @@
 	   (reg:DI FPM_REGNUM)]
 	  SME_FP8_TERNARY_SLICE))]
   "TARGET_STREAMING_SME_F8F32"
-  {
-    operands[4] = GEN_INT (INTVAL (operands[1]) + 3);
-    return "<optab>l\tza.s[%w0, %1:%4, vgx<vector_count>], %2, %3.b";
-  }
+  "<optab>l\tza.s[%w0, %1:%[SME_RANGE_END3:1], vgx<vector_count>], %2, %3.b"
 )
 
 ;; svmla_lane_za16[_mf8]_vg2x1_fpm, svmla_lane_za32[_mf8]_vg4x1_fpm,
@@ -2747,11 +2672,8 @@
 	     UNSPEC_SVE_LANE_SELECT)
 	   (reg:DI FPM_REGNUM)]
 	  SME_FP8_TERNARY_SLICE))]
-   "TARGET_STREAMING_SME_F8F16"
-  {
-    operands[5] = GEN_INT (INTVAL (operands[1]) + 1);
-    return "<optab>\tza.h[%w0, %1:%5<SME_ZA_FP8_x124:vg_modifier>], %2<SME_ZA_FP8_x124:z_suffix>, %3.b[%4]";
-  }
+  "TARGET_STREAMING_SME_F8F16"
+  "<optab>\tza.h[%w0, %1:%[SME_RANGE_END1:1]<SME_ZA_FP8_x124:vg_modifier>], %2<SME_ZA_FP8_x124:z_suffix>, %3.b[%4]"
 )
 
 ;; svmla_lane_za32[_mf8]_vg4x1_fpm, svmla_lane_za32[_mf8]_vg4x2_fpm,
@@ -2770,11 +2692,8 @@
 	     UNSPEC_SVE_LANE_SELECT)
 	   (reg:DI FPM_REGNUM)]
 	  SME_FP8_TERNARY_SLICE))]
-   "TARGET_STREAMING_SME_F8F32"
-  {
-    operands[5] = GEN_INT (INTVAL (operands[1]) + 3);
-    return "<optab>l\tza.s[%w0, %1:%5<SME_ZA_FP8_x124:vg_modifier>], %2<z_suffix>, %3.b[%4]";
-  }
+  "TARGET_STREAMING_SME_F8F32"
+  "<optab>l\tza.s[%w0, %1:%[SME_RANGE_END3:1]<SME_ZA_FP8_x124:vg_modifier>], %2<z_suffix>, %3.b[%4]"
 )
 
 ;; -------------------------------------------------------------------------
@@ -2992,6 +2911,7 @@
 ;; Includes:
 ;; - LUTI2 (SME2)
 ;; - LUTI4 (SME2)
+;; - LUTI6 (SME2p3)
 ;; -------------------------------------------------------------------------
 
 (define_c_enum "unspec" [
@@ -3029,14 +2949,58 @@
 ;; LUTI4 (four registers, 8-bit)
 ;; Variants are also available for: _u8
 ;; svint8x4_t svluti4_zt_s8_x4 (uint64_t zt0, svuint8x2_t zn)
-;;	      __arm_streaming __arm_in ("zt0");  */
-(define_insn "aarch64_sme_lut_zt"
+;;	      __arm_streaming __arm_in ("zt0");
+;;
+;; or
+;;
+;; LUTI6 (table, four registers, 8-bit)
+;; Variants are also available for: _u8 and _mf8.
+;; svint8x4_t svluti6_zt_s8_x4 (uint64_t zt0, svuint8x3_t zn)
+;;	      __arm_streaming __arm_in ("zt0");
+(define_insn "@aarch64_sme_lut_zt<mode>"
   [(set (match_operand:VNx64QI 0 "aligned_register_operand" "=Uw4")
 	(unspec:VNx64QI
 	  [(reg:V8DI ZT0_REGNUM)
 	   (reg:DI SME_STATE_REGNUM)
-	   (match_operand:VNx32QI 1 "register_operand" "w")]
+	   (match_operand:SME_LUT_ZT_INPUT 1 "register_operand" "<sme_lut_zt_input_constraint>")]
 	  UNSPEC_SME_LUTI_ZT))]
-  "TARGET_SME_LUTv2 && TARGET_STREAMING"
-  "luti4\t%0, zt0, {%Z1 - %T1}"
+  "TARGET_STREAMING"
+  {
+    if (<MODE>mode == VNx32QImode)
+      return "luti4\t%0, zt0, {%Z1 - %T1}";
+    return "luti6\t%0, zt0, {%Z1 - %U1}";
+  }
+)
+
+;; LUTI6 (table, single, 8-bit)
+;; Variants are also available for: _u8 and _mf8.
+;; svint8_t svluti6_zt_s8 (uint64_t zt0, svuint8_t zn)
+;;         __arm_streaming __arm_in ("zt0");
+(define_insn "aarch64_sme_luti6_zt_single"
+  [(set (match_operand:VNx16QI 0 "register_operand" "=w")
+	(unspec:VNx16QI
+	  [(reg:V8DI ZT0_REGNUM)
+	   (reg:DI SME_STATE_REGNUM)
+	   (match_operand:VNx16QI 1 "register_operand" "w")]
+	  UNSPEC_SME_LUTI_ZT))]
+  "TARGET_SME2p3 && TARGET_STREAMING"
+  "luti6\t%0.b, zt0, %Z1"
+)
+
+;; LUTI6 (vector, 16-bit)
+;; Variants are also available for: _u16, _f16 and _bf16.
+;; svint16x4_t svluti6_lane_s16_x4_s16_x2_u8_x2 (svint16x2_t table,
+;;                                               svuint8x2_t indices,
+;;                                               uint64_t imm_idx) __arm_streaming;
+
+(define_insn "@aarch64_sme_luti6<mode>"
+  [(set (match_operand:VNx32HI 0 "aligned_register_operand" "=Uw4")
+	(unspec:VNx32HI
+	 [(match_operand:SVE_FULL_Hx2 1 "register_operand" "w")
+	  (match_operand:VNx32QI  2 "register_operand" "w")
+	  (match_operand:DI 3 "const_int_operand")]
+	  UNSPEC_SME_LUTI))]
+  "TARGET_SME2p3 && TARGET_STREAMING"
+  "luti6\t%0, %1, {%Z2 - %T2}[%3]"
+  [(set_attr "sve_type" "sve_int_general")]
 )

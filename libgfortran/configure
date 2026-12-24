@@ -6119,6 +6119,11 @@ else
   gfortran_use_symver=yes
 fi
 
+case "$target_os" in
+  hpux*)
+    gfortran_use_symver=no
+    ;;
+esac
 if test "x$gfortran_use_symver" != xno; then
   save_LDFLAGS="$LDFLAGS"
   LDFLAGS="$LDFLAGS -fPIC -shared -Wl,--version-script,./conftest.map"
@@ -13237,7 +13242,7 @@ else
   lt_dlunknown=0; lt_dlno_uscore=1; lt_dlneed_uscore=2
   lt_status=$lt_dlunknown
   cat > conftest.$ac_ext <<_LT_EOF
-#line 13240 "configure"
+#line 13245 "configure"
 #include "confdefs.h"
 
 #if HAVE_DLFCN_H
@@ -13343,7 +13348,7 @@ else
   lt_dlunknown=0; lt_dlno_uscore=1; lt_dlneed_uscore=2
   lt_status=$lt_dlunknown
   cat > conftest.$ac_ext <<_LT_EOF
-#line 13346 "configure"
+#line 13351 "configure"
 #include "confdefs.h"
 
 #if HAVE_DLFCN_H
@@ -17899,7 +17904,7 @@ ax_pthread_flags="pthreads none -Kthread -pthread -pthreads -mthreads pthread --
 #      -D_REENTRANT too), HP C (must be checked before -lpthread, which
 #      is present but should not be used directly; and before -mthreads,
 #      because the compiler interprets this as "-mt" + "-hreads")
-# -mthreads: Mingw32/gcc, Lynx/gcc
+# -mthreads: Lynx/gcc
 # pthread: Linux, etcetera
 # --thread-safe: KAI C++
 # pthread-config: use pthread-config program (for GNU Pth library)
@@ -32288,7 +32293,7 @@ else
 fi
 cat confdefs.h - <<_ACEOF >conftest.$ac_ext
 /* end confdefs.h.  */
-__INT64_TYPE__ foovar = 0;
+int foovar = 0;
 int
 main ()
 {

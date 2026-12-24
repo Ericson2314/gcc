@@ -39,9 +39,11 @@
 #include "tree-vector-builder.h"
 #include "rtx-vector-builder.h"
 #include "vec-perm-indices.h"
+#include "aarch64-builtins.h"
 #include "aarch64-acle-builtins.h"
 #include "aarch64-neon-builtins-base.h"
 #include "aarch64-neon-builtins-functions.h"
+#include "aarch64-neon-builtins-shapes.h"
 #include "gimple-fold.h"
 #include "ssa.h"
 #include "emit-rtl.h"
@@ -64,12 +66,21 @@ build_optimization_barrier (tree value)
   return stmt;
 }
 
-/* Build a cast expression, `(TYPE)EXPR`, if necessary to make an expression
-   with type TYPE.  */
+/* Build a reinterpret expression, `VIEW_CONVERT_EXPR<TYPE>(EXPR)`, if necessary
+ * to make an expression with type TYPE.  */
 tree
 build_cast (tree type, tree expr)
 {
   return TREE_TYPE (expr) != type ? fold_build1 (VIEW_CONVERT_EXPR, type, expr)
+				  : expr;
+}
+
+/* Build a cast expression, `(TYPE)EXPR`, if necessary to make an expression
+   with type TYPE.  */
+tree
+build_convert (tree type, tree expr)
+{
+  return TREE_TYPE (expr) != type ? fold_build1 (CONVERT_EXPR, type, expr)
 				  : expr;
 }
 
@@ -114,6 +125,20 @@ build_lane_set (tree vec, tree index, tree elem)
   auto offset = fold_build2 (MULT_EXPR, bitsizetype, elem_size,
 			     convert_lane_index (vec_len, index));
   return fold_build3 (BIT_INSERT_EXPR, vec_type, vec, elem, offset);
+}
+
+/* Build an extract of half of the 128-bit vector VEC.  HIGH_P selects the upper
+   half. */
+tree
+build_vec_extract_half (tree vec, bool high_p)
+{
+  auto vec_type = TREE_TYPE (vec);
+  gcc_assert (known_eq (GET_MODE_BITSIZE (TYPE_MODE (vec_type)), 128));
+  auto ret_type
+    = build_vector_type (TREE_TYPE (vec_type),
+			 TYPE_VECTOR_SUBPARTS (vec_type).to_constant () / 2);
+  return fold_build3 (BIT_FIELD_REF, ret_type, vec, bitsize_int (64),
+		      bitsize_int (high_p ^ BYTES_BIG_ENDIAN ? 64 : 0));
 }
 
 /* Build an expression for a vector with all lanes set to `ELEM`.  */
@@ -216,12 +241,13 @@ one_element_vector_type_p (tree type)
   return VECTOR_TYPE_P (type) && known_eq (TYPE_VECTOR_SUBPARTS (type), 1U);
 }
 
-tree
-build_var (tree type)
+/* Build a vector type with enough elements for a 128-bit vector register.  */
+static tree
+build_128bit_vector_type (tree elem_type)
 {
-  return gimple_in_ssa_p (cfun) && is_gimple_reg_type (type)
-	   ? make_ssa_name (type)
-	   : create_tmp_var (type);
+  gcc_assert (128 % tree_to_uhwi (TYPE_SIZE (elem_type)) == 0);
+  return build_vector_type (elem_type,
+			    128 / tree_to_uhwi (TYPE_SIZE (elem_type)));
 }
 
 /* Build a call to the internal function IFN.
@@ -230,13 +256,16 @@ build_var (tree type)
    is cast back to the expected singleton vector type.  */
 static tree
 build_ifn_call (gimple_folder &f, internal_fn ifn, tree ret_type,
-		vec<tree> &args)
+		const array_slice<const tree> args)
 {
-  for (auto &arg : args)
-    if (one_element_vector_type_p (TREE_TYPE (arg)))
-      arg = f.force_val (build_cast (TREE_TYPE (TREE_TYPE (arg)), arg));
-
-  auto call = gimple_build_call_internal_vec (ifn, args);
+  unsigned i = 0, nargs = args.size ();
+  auto call = gimple_build_call_internal_1 (ifn, nargs);
+  for (tree arg : args)
+    {
+      if (one_element_vector_type_p (TREE_TYPE (arg)))
+	arg = f.force_val (build_cast (TREE_TYPE (TREE_TYPE (arg)), arg));
+      gimple_call_set_arg (call, i++, arg);
+    }
   gimple_seq_add_stmt_without_update (&f.stmts, call);
 
   if (!one_element_vector_type_p (ret_type))
@@ -252,6 +281,16 @@ build_ifn_call (gimple_folder &f, internal_fn ifn, tree ret_type,
       gimple_call_set_lhs (call, ret);
       return build_vec_dup (ret_type, ret);
     }
+}
+
+/* Convenience overload to allow passing ARGS as a braced list without creating
+    an intermediate array variable.  */
+static tree
+build_ifn_call (gimple_folder &f, internal_fn ifn, tree ret_type,
+		const std::initializer_list<const tree> args)
+{
+  return build_ifn_call (f, ifn, ret_type,
+			 array_slice<const tree> (args.begin (), args.size ()));
 }
 
 /* Base class for all function expanders.
@@ -270,11 +309,11 @@ public:
   {
     if (f.call_properties () & CP_RAISE_FP_EXCEPTIONS)
       {
-	f.assign (f.lhs, ret);
-	return build_optimization_barrier (f.lhs);
+	f.assign (f.lhs (), ret);
+	return build_optimization_barrier (f.lhs ());
       }
     else
-      return gimple_build_assign (f.lhs, ret);
+      return gimple_build_assign (f.lhs (), ret);
   }
 
   tree memory_scalar_type (const function_instance &f) const override
@@ -379,6 +418,25 @@ code_for_shrn2_n (rtx_code code, machine_mode mode)
   return code_for_aarch64_shrn2_n (code, shift, mode);
 }
 
+/* `vrecpe` and `vrsqrte` are defined for both floating-point and unsigned
+   integer types.  */
+static insn_code
+code_for_recpe (machine_mode mode)
+{
+  return FLOAT_MODE_P (GET_MODE_INNER (mode))
+	 ? code_for_aarch64_frecpe (mode)
+	 : code_for_aarch64_urecpe (mode);
+}
+
+/* Likewise for `vrsqrte`.  */
+static insn_code
+code_for_rsqrte (machine_mode mode)
+{
+  return FLOAT_MODE_P (GET_MODE_INNER (mode))
+	 ? code_for_aarch64_rsqrte (mode)
+	 : code_for_aarch64_ursqrte (mode);
+}
+
 /* For intrinsics whose instruction is selected by a mode through the
    code_for_* helpers that insn-opinit.h generates for `@`-prefixed
    pattterns.  */
@@ -467,11 +525,11 @@ public:
       {
       case TYPE_signed:
       case TYPE_unsigned:
-	return gimple_build_assign (f.lhs, m_int_code, arg0, arg1, arg2);
+	return gimple_build_assign (f.lhs (), m_int_code, arg0, arg1, arg2);
       case TYPE_float:
-	return gimple_build_assign (f.lhs, m_float_code, arg0, arg1, arg2);
+	return gimple_build_assign (f.lhs (), m_float_code, arg0, arg1, arg2);
       case TYPE_poly:
-	return gimple_build_assign (f.lhs, m_poly_code, arg0, arg1, arg2);
+	return gimple_build_assign (f.lhs (), m_poly_code, arg0, arg1, arg2);
       default:
 	gcc_unreachable ();
       }
@@ -565,15 +623,258 @@ using gimple_arith = gimple_arith_base<arith_kind::normal>;
 using gimple_arith_dup = gimple_arith_base<arith_kind::dup>;
 using gimple_arith_lane = gimple_arith_base<arith_kind::lane>;
 
+/* Expands to the insn `@aarch64_pmul<mode>` for polynomial types, defers to
+  `gimple_arith (MULT_EXPR)` for other types.  */
+struct gimple_mult : public gimple_insn_based_function
+{
+  constexpr gimple_mult () : gimple_insn_based_function (0) {}
+
+  insn_code code_for (function_expander &e, machine_mode mode) const override
+  {
+    gcc_assert (e.type_suffix (0).tclass == TYPE_poly);
+    return code_for_aarch64_pmul (mode);
+  }
+
+  gimple *fold (gimple_folder &f) const override
+  {
+    if (f.type_suffix (0).tclass == TYPE_poly)
+      return nullptr;
+
+    return gimple_arith (MULT_EXPR).fold (f);
+  }
+};
+
+/* `vmulx` intrinsics.  The lane and by-scalar forms duplicate the selected
+   value and multiply by that, which combine then matches as the indexed
+   instruction.  */
+template <arith_kind kind>
+class gimple_fmulx : public gimple_insn_based_function
+{
+  insn_code code_for (function_expander &, machine_mode mode) const override
+  {
+    return code_for_aarch64_fmulx (mode);
+  }
+
+  /* Return the value of VAL if it is a floating-point constant or a vector
+     splat of one (otherwise return null).  */
+  static const real_value *constant_value (tree val)
+  {
+    if (VECTOR_TYPE_P (TREE_TYPE (val)))
+      val = ssa_uniform_vector_p (val);
+    return val && TREE_CODE (val) == REAL_CST ? TREE_REAL_CST_PTR (val)
+					      : nullptr;
+  }
+
+  /* Return a constant of type TYPE with every element equal to VAL.  */
+  static tree build_real_splat (tree type, const real_value &val)
+  {
+    return VECTOR_TYPE_P (type)
+	     ? build_vec_dup (type, build_real (TREE_TYPE (type), val))
+	     : build_real (type, val);
+  }
+
+  /* Return A * B.  One-element vector modes have no multiplication pattern
+     and vector lowering has already run by the time some calls are folded,
+     so calculate those on the element type.  */
+  static tree build_multiply (gimple_folder &f, tree a, tree b)
+  {
+    auto type = TREE_TYPE (a);
+    if (!one_element_vector_type_p (type))
+      return fold_build2 (MULT_EXPR, type, a, b);
+
+    auto elt_type = TREE_TYPE (type);
+    auto res = fold_build2 (MULT_EXPR, elt_type,
+			    f.force_val (build_cast (elt_type, a)),
+			    f.force_val (build_cast (elt_type, b)));
+    return build_vec_dup (type, f.force_val (res));
+  }
+
+public:
+  constexpr gimple_fmulx () : gimple_insn_based_function (0) {}
+
+  /* FMULX is a multiplication except that a zero times an infinity gives 2.0
+     with the sign of the product, so a call with a constant operand can be
+     folded to a plain multiplication unless that operand is a zero or an
+     infinity.  */
+  gimple *fold (gimple_folder &f) const override
+  {
+    if (kind != arith_kind::normal)
+      return nullptr;
+
+    auto a = gimple_call_arg (f.call, 0);
+    auto b = gimple_call_arg (f.call, 1);
+    auto a_val = constant_value (a);
+    auto b_val = constant_value (b);
+
+    if (a_val && b_val)
+      {
+	auto zero = a_val;
+	auto other = b_val;
+	if (real_equal (b_val, &dconst0))
+	  std::swap (zero, other);
+	if (real_equal (zero, &dconst0) && real_isinf (other))
+	  {
+	    /* This case raises no floating-point exception, so it does not
+	       need an optimization barrier.  */
+	    real_value res = dconst2;
+	    res.sign = zero->sign ^ other->sign;
+	    return gimple_build_assign (f.lhs (),
+					build_real_splat (TREE_TYPE (a), res));
+	  }
+	return this->maybe_optimization_barrier (f, build_multiply (f, a, b));
+      }
+
+    if (auto cst = a_val ? a_val : b_val)
+      if (!real_equal (cst, &dconst0) && !real_isinf (cst))
+	return this->maybe_optimization_barrier (f, build_multiply (f, a, b));
+
+    return nullptr;
+  }
+
+  rtx expand (function_expander &e) const override
+  {
+    if (kind == arith_kind::normal)
+      return gimple_insn_based_function::expand (e);
+
+    /* The instruction has no form for one-element vectors, so such arguments
+       and results are handled as scalars.  */
+    auto ret_mode = e.result_mode ();
+    auto mode = known_eq (GET_MODE_NUNITS (ret_mode), 1U)
+		  ? GET_MODE_INNER (ret_mode)
+		  : ret_mode;
+
+    if (e.arg_mode (0) != mode)
+      e.args[0] = force_lowpart_subreg (mode, e.args[0], e.arg_mode (0));
+
+    if (kind == arith_kind::lane)
+      {
+	auto vec_mode = e.arg_mode (1);
+	auto elt_mode = GET_MODE_INNER (vec_mode);
+	if (known_eq (GET_MODE_NUNITS (vec_mode), 1U))
+	  e.args[1] = force_lowpart_subreg (elt_mode, e.args[1], vec_mode);
+	else
+	  {
+	    /* The argument can be a constant or a MEM, but the extraction
+	       needs a register.  */
+	    auto vec = force_reg (vec_mode, e.args[1]);
+	    auto index = aarch64_endian_lane_rtx (vec_mode,
+						  INTVAL (e.args[2]));
+	    auto elt = gen_reg_rtx (elt_mode);
+	    emit_insn (gen_aarch64_get_lane (vec_mode, elt, vec, index));
+	    e.args[1] = elt;
+	  }
+	e.args.pop ();
+      }
+
+    /* Both the lane and the by-scalar forms multiply by a duplicate of a
+       single value.  */
+    if (VECTOR_MODE_P (mode))
+      e.args[1] = force_reg (mode, expand_vector_broadcast (mode, e.args[1]));
+    else if (GET_MODE (e.args[1]) != mode)
+      e.args[1] = force_lowpart_subreg (mode, e.args[1], GET_MODE (e.args[1]));
+
+    auto res = e.use_exact_insn (code_for_aarch64_fmulx (mode));
+    return mode == ret_mode ? res : force_lowpart_subreg (ret_mode, res, mode);
+  }
+};
+
+/* Dot product intrinsics.  */
+template <arith_kind kind = arith_kind::normal>
+class gimple_dot : public gimple_function_base
+{
+  /* Used for the mixed-sign forms.  */
+  int m_unspec;
+
+  int unspec_for (function_expander &e) const
+  {
+    if (m_unspec != UNSPEC_NONE)
+      return m_unspec;
+    if (FLOAT_MODE_P (GET_MODE_INNER (e.result_mode ())))
+      return UNSPEC_FDOT;
+    return e.type_suffix (0).unsigned_p ? UNSPEC_UDOT : UNSPEC_SDOT;
+  }
+
+  /* Return the indexed instruction whose second multiplicand has mode
+     LANE_MODE.  */
+  insn_code code_for_lane (int unspec, machine_mode mode,
+			   machine_mode lane_mode) const
+  {
+    if (unspec == UNSPEC_USDOT || unspec == UNSPEC_SUDOT)
+      return code_for_aarch64_dot_lane (unspec, lane_mode, mode);
+
+    if (unspec == UNSPEC_FDOT)
+      return code_for_sdot_lane (lane_mode, mode);
+
+    return known_eq (GET_MODE_SIZE (lane_mode), 8U)
+	     ? code_for_aarch64_dot_lane (unspec, mode)
+	     : code_for_aarch64_dot_laneq (unspec, mode);
+  }
+
+public:
+  constexpr gimple_dot (int unspec = UNSPEC_NONE) : m_unspec (unspec) {}
+
+  gimple *fold (gimple_folder &) const override { return nullptr; }
+
+  rtx expand (function_expander &e) const override
+  {
+    auto unspec = unspec_for (e);
+
+    if (kind != arith_kind::lane)
+      {
+	e.rotate_inputs_left (0, 3);
+	auto optab = unspec == UNSPEC_UDOT    ? udot_prod_optab
+		     : unspec == UNSPEC_USDOT ? usdot_prod_optab
+					      : sdot_prod_optab;
+	return e.use_exact_insn (convert_optab_handler (optab, e.result_mode (),
+							GET_MODE (e.args[0])));
+      }
+
+    /* The index counts groups of four bytes in architectural order, whereas
+       the patterns take a GCC vector lane number and convert it back when
+       printing the instruction.  The signed and unsigned patterns do that
+       conversion over the elements of the indexed vector rather than over
+       the groups, so follow suit here.  */
+    auto lane_mode = GET_MODE (e.args[2]);
+    auto count = unspec == UNSPEC_SDOT || unspec == UNSPEC_UDOT
+		   ? GET_MODE_NUNITS (lane_mode).to_constant ()
+		   : GET_MODE_SIZE (lane_mode).to_constant () / 4;
+    e.args[3] = gen_int_mode (ENDIAN_LANE_N (count, INTVAL (e.args[3])),
+			      SImode);
+    return e.use_exact_insn (code_for_lane (unspec, e.result_mode (),
+					    lane_mode));
+  }
+};
+
 struct gimple_create : public gimple_function_base
 {
   gimple *fold (gimple_folder &f) const override
   {
     auto arg = gimple_call_arg (f.call, 0);
-    return gimple_build_assign (f.lhs, fold_build1 (VIEW_CONVERT_EXPR,
-						    TREE_TYPE (f.lhs), arg));
+    return gimple_build_assign (f.lhs (), fold_build1 (VIEW_CONVERT_EXPR,
+						       f.ret_type, arg));
   }
 };
+
+/* Concatenate LOW_HALF and HIGH_HALF into a single vector.  */
+static tree
+build_combine (gimple_folder &f, tree low_half, tree high_half)
+{
+  auto arg_type = TREE_TYPE (low_half);
+  auto elem_type = TREE_TYPE (arg_type);
+  auto ret_type
+    = build_vector_type (elem_type, TYPE_VECTOR_SUBPARTS (arg_type) * 2);
+
+  if (one_element_vector_type_p (arg_type))
+    {
+      low_half = f.force_val (fold_build1 (VIEW_CONVERT_EXPR, elem_type, low_half));
+      high_half = f.force_val (fold_build1 (VIEW_CONVERT_EXPR, elem_type, high_half));
+    }
+
+  if (BYTES_BIG_ENDIAN)
+    std::swap (low_half, high_half);
+
+  return build_constructor_va (ret_type, 2, NULL_TREE, low_half, NULL_TREE, high_half);
+}
 
 struct gimple_combine : public gimple_function_base
 {
@@ -581,22 +882,7 @@ struct gimple_combine : public gimple_function_base
   {
     auto arg1 = gimple_call_arg (f.call, 0);
     auto arg2 = gimple_call_arg (f.call, 1);
-    auto arg_type = TREE_TYPE (arg1);
-    auto elem_type = TREE_TYPE (arg_type);
-    auto ret_type = TREE_TYPE (f.lhs);
-
-    if (known_eq (TYPE_VECTOR_SUBPARTS (arg_type), 1U))
-      {
-	arg1 = f.force_val (fold_build1 (VIEW_CONVERT_EXPR, elem_type, arg1));
-	arg2 = f.force_val (fold_build1 (VIEW_CONVERT_EXPR, elem_type, arg2));
-      }
-
-    if (BYTES_BIG_ENDIAN)
-      std::swap (arg1, arg2);
-
-    return gimple_build_assign (f.lhs,
-				build_constructor_va (ret_type, 2, NULL_TREE,
-						      arg1, NULL_TREE, arg2));
+    return gimple_build_assign (f.lhs (), build_combine (f, arg1, arg2));
   }
 };
 
@@ -606,7 +892,7 @@ struct gimple_get_lane : public gimple_function_base
   {
     auto src = gimple_call_arg (f.call, 0);
     auto lane = gimple_call_arg (f.call, 1);
-    return gimple_build_assign (f.lhs, build_lane_get (src, lane));
+    return gimple_build_assign (f.lhs (), build_lane_get (src, lane));
   }
 };
 
@@ -616,10 +902,8 @@ struct gimple_get_half : public gimple_function_base
   gimple *fold (gimple_folder &f) const override
   {
     auto src = gimple_call_arg (f.call, 0);
-    auto half
-      = fold_build3 (BIT_FIELD_REF, TREE_TYPE (f.lhs), src, bitsize_int (64),
-		     bitsize_int (high_half_p ^ BYTES_BIG_ENDIAN ? 64 : 0));
-    return gimple_build_assign (f.lhs, half);
+    auto half = build_vec_extract_half (src, high_half_p);
+    return gimple_build_assign (f.lhs (), half);
   }
 };
 
@@ -630,7 +914,7 @@ struct gimple_set_lane : public gimple_function_base
     auto elem = gimple_call_arg (f.call, 0);
     auto src = gimple_call_arg (f.call, 1);
     auto lane = gimple_call_arg (f.call, 2);
-    return gimple_build_assign (f.lhs, build_lane_set (src, lane, elem));
+    return gimple_build_assign (f.lhs (), build_lane_set (src, lane, elem));
   }
 };
 
@@ -648,7 +932,7 @@ struct gimple_copy_lane : public gimple_function_base
 
     // vec1[lane1] = tmp1
     // lhs = vec1
-    return gimple_build_assign (f.lhs, build_lane_set (vec1, lane1, tmp1));
+    return gimple_build_assign (f.lhs (), build_lane_set (vec1, lane1, tmp1));
   }
 };
 
@@ -657,8 +941,219 @@ struct gimple_dup : public gimple_function_base
   gimple *fold (gimple_folder &f) const override
   {
     auto elem = gimple_call_arg (f.call, 0);
-    auto ret_type = TREE_TYPE (f.lhs);
-    return gimple_build_assign (f.lhs, build_vec_dup (ret_type, elem));
+    return gimple_build_assign (f.lhs (), build_vec_dup (f.ret_type, elem));
+  }
+};
+
+template <bool high_p>
+struct gimple_widen : public gimple_function_base
+{
+  gimple *fold (gimple_folder &f) const override
+  {
+    auto arg = gimple_call_arg (f.call, 0);
+    auto ret_type = TREE_TYPE (f.lhs ());
+
+    if (high_p)
+      arg = f.force_val (build_vec_extract_half (arg, true));
+
+    return gimple_build_assign (f.lhs (), build_convert (ret_type, arg));
+  }
+};
+
+template <bool high_p>
+struct gimple_narrow: public gimple_function_base
+{
+  gimple *fold (gimple_folder &f) const override
+  {
+    auto src = gimple_call_arg (f.call, 0);
+    auto arg = gimple_call_arg (f.call, high_p);
+
+    auto ret_type = TREE_TYPE (f.lhs ());
+    auto src_type = TREE_TYPE (src);
+    auto arg_type = TREE_TYPE (arg);
+    auto trunc_type = high_p ? src_type : ret_type;
+
+    if (TYPE_SIGN (arg_type) != TYPE_SIGN (ret_type))
+      arg = f.force_val (
+	fold_build2 (MAX_EXPR, arg_type, arg, build_zero_cst (arg_type)));
+
+    auto truncated = f.force_val (build_convert (trunc_type, arg));
+    auto ret = high_p ? build_combine (f, src, truncated) : truncated;
+    return gimple_build_assign (f.lhs (), ret);
+  }
+};
+
+template <bool high_p>
+struct gimple_narrow_saturate : public gimple_function_base
+{
+  gimple *fold (gimple_folder &f) const override
+  {
+    auto src = gimple_call_arg (f.call, 0);
+    auto arg = gimple_call_arg (f.call, high_p);
+
+    auto ret_type = TREE_TYPE (f.lhs ());
+    auto src_type = TREE_TYPE (src);
+    auto arg_type = TREE_TYPE (arg);
+    auto trunc_type = high_p ? src_type : ret_type;
+
+    if (TYPE_SIGN (arg_type) != TYPE_SIGN (ret_type))
+      arg = f.force_val (
+	fold_build2 (MAX_EXPR, arg_type, arg, build_zero_cst (arg_type)));
+
+    auto truncated
+      = f.force_val (build_ifn_call (f, IFN_SAT_TRUNC, trunc_type, {arg}));
+    auto ret = high_p ? build_combine (f, src, truncated) : truncated;
+    return gimple_build_assign (f.lhs (), ret);
+  }
+};
+
+template <bool high_p>
+struct gimple_widening_arith : public gimple_function_base
+{
+  tree_code m_code ;
+
+  constexpr gimple_widening_arith (tree_code code) : m_code (code) {}
+
+  gimple *fold (gimple_folder &f) const override
+  {
+    auto lhs = gimple_call_arg (f.call, 0);
+    auto rhs = gimple_call_arg (f.call, 1);
+    auto ret_type = TREE_TYPE (f.lhs ());
+
+    if (high_p)
+      rhs = f.force_val (build_vec_extract_half (rhs, true));
+    rhs = f.force_val (build_convert (ret_type, rhs));
+
+    /* Cast to unsigned to avoid UB on signed overflow.  */
+    auto utype = unsigned_type_for (TREE_TYPE (lhs));
+    lhs = f.force_val (build_cast (utype, lhs));
+    rhs = f.force_val (build_cast (utype, rhs));
+    auto ret = f.force_val (fold_build2 (this->m_code, utype, lhs, rhs));
+    ret = f.force_val (build_cast (ret_type, ret));
+
+    return gimple_build_assign (f.lhs (), ret);
+  }
+};
+
+template <bool high_p, bool accum_p>
+struct gimple_widening_abd_base : public gimple_function_base
+{
+  gimple *fold (gimple_folder &f) const override
+  {
+    auto lhs = gimple_call_arg (f.call, accum_p ? 1 : 0);
+    auto rhs = gimple_call_arg (f.call, accum_p ? 2 : 1);
+    auto ret_type = f.ret_type;
+    auto utype = unsigned_type_for (ret_type);
+
+    auto ifn = high_p ? IFN_VEC_WIDEN_ABD_HI : IFN_VEC_WIDEN_ABD;
+    auto call = build_ifn_call (f, ifn, ret_type, {lhs, rhs});
+
+    if (!accum_p)
+      return gimple_build_assign (f.lhs (), call);
+
+    auto acc = gimple_call_arg (f.call, 0);
+    acc = f.force_val (build_cast (utype, acc));
+    call = f.force_val (build_cast (utype, call));
+
+    auto sum = f.force_val (fold_build2 (PLUS_EXPR, utype, call, acc));
+    auto ret = f.force_val (build_cast (ret_type, sum));
+    return gimple_build_assign (f.lhs (), ret);
+  }
+};
+template <bool high_p> using gimple_widening_abd = gimple_widening_abd_base<high_p, false>;
+template <bool high_p> using gimple_widening_aba = gimple_widening_abd_base<high_p, true>;
+
+/* vaddhn_T      (     lhs, rhs)  =       trunc ((lhs + rhs) >> bitsize (T))
+   vaddhn_high_T (acc, lhs, rhs)  = {acc, trunc ((lhs + rhs) >> bitsize (T))}
+
+   vraddhn_T      (     lhs, rhs) =       trunc ((lhs + rhs + (1 << (bitsize (T) / 2 - 1))) >> bitsize (T))
+   vraddhn_high_T (acc, lhs, rhs) = {acc, trunc ((lhs + rhs + (1 << (bitsize (T) / 2 - 1))) >> bitsize (T))}  */
+template <bool rounding_p, bool high_p>
+struct gimple_narrowing_arith_base : public gimple_function_base
+{
+  tree_code m_code ;
+  constexpr gimple_narrowing_arith_base (tree_code code) : m_code (code) {}
+
+  gimple *fold (gimple_folder &f) const override
+  {
+    auto acc = gimple_call_arg (f.call, 0);
+    auto lhs = gimple_call_arg (f.call, high_p ? 1 : 0);
+    auto rhs = gimple_call_arg (f.call, high_p ? 2 : 1);
+
+    auto ret_type = f.ret_type;
+    auto acc_type = TREE_TYPE (acc);
+    auto lhs_type = TREE_TYPE (lhs);
+    auto trunc_type = high_p ? acc_type : ret_type;
+
+    auto utype = unsigned_type_for (lhs_type);
+    auto shift
+      = build_convert (TREE_TYPE (utype), TYPE_SIZE (TREE_TYPE (ret_type)));
+
+    lhs = f.force_val (build_cast (utype, lhs));
+    rhs = f.force_val (build_cast (utype, rhs));
+
+    auto sum = f.force_val (fold_build2 (this->m_code, utype, lhs, rhs));
+
+    // sum += (1 << (shift - 1))
+    if (rounding_p)
+      {
+	auto shift_type = TREE_TYPE (shift);
+	auto one = build_one_cst (shift_type);
+	auto shiftm1 = fold_build2 (MINUS_EXPR, shift_type, shift, one);
+	auto mask = fold_build2 (LSHIFT_EXPR, shift_type, one, shiftm1);
+	auto dup = build_vec_dup (utype, mask);
+	sum = f.force_val (fold_build2 (PLUS_EXPR, utype, sum, dup));
+      }
+
+    auto shifted = f.force_val (fold_build2 (RSHIFT_EXPR, utype, sum, shift));
+    auto narrowed = f.force_val (build_convert (trunc_type, shifted));
+
+    if (high_p)
+      return gimple_build_assign (f.lhs (), build_combine (f, acc, narrowed));
+    else
+      return gimple_build_assign (f.lhs (), narrowed);
+  }
+};
+template <bool high_p> using gimple_narrowing_arith = gimple_narrowing_arith_base<false, high_p>;
+template <bool high_p> using gimple_rounding_arith = gimple_narrowing_arith_base<true, high_p>;
+
+// vhsub (lhs, rhs) = narrow ((extend (lhs) - extend (rhs)) >> 1)
+struct gimple_halving_sub : public gimple_function_base
+{
+  rtx expand (function_expander &e) const override
+  {
+    auto mode = e.arg_mode (0);
+    auto icode = (e.type_suffix (0).tclass == TYPE_signed)
+		   ? code_for_aarch64_hsub (SIGN_EXTEND, mode)
+		   : code_for_aarch64_hsub (ZERO_EXTEND, mode);
+    return e.use_exact_insn (icode);
+  }
+
+  gimple *fold (gimple_folder &f) const override
+  {
+    auto lhs = gimple_call_arg (f.call, 0);
+    auto rhs = gimple_call_arg (f.call, 1);
+    auto ret_type = f.ret_type;
+
+    /* RTL cannot handle vector registers greater than 16 bytes.  */
+    if (tree_to_uhwi (TYPE_SIZE_UNIT (ret_type)) == 16)
+      return nullptr;
+
+    auto etype = TREE_TYPE (ret_type);
+    auto wetype = build_nonstandard_integer_type (TYPE_PRECISION (etype) * 2,
+						  TYPE_UNSIGNED (etype));
+    auto wtype = build_vector_type (wetype, TYPE_VECTOR_SUBPARTS (ret_type));
+
+    lhs = f.force_val (build_convert (wtype, lhs));
+    rhs = f.force_val (build_convert (wtype, rhs));
+
+    /* Don't need to do the subtraction in unsigned, because the subtraction on
+       the widened variables cannot overflow.  */
+    auto diff = f.force_val (fold_build2 (MINUS_EXPR, wtype, lhs, rhs));
+    auto shift = f.force_val (
+      fold_build2 (RSHIFT_EXPR, wtype, diff, build_one_cst (wtype)));
+    auto narrow = f.force_val (build_convert (ret_type, shift));
+    return gimple_build_assign (f.lhs (), narrow);
   }
 };
 
@@ -668,13 +1163,12 @@ struct gimple_dup_lane : public gimple_function_base
   {
     auto vec = gimple_call_arg (f.call, 0);
     auto lane = gimple_call_arg (f.call, 1);
-    auto type = TREE_TYPE (f.lhs);
 
     // tmp1 = vec[lane]
     auto tmp1 = f.force_val (build_lane_get (vec, lane));
 
     // lhs = VEC_DUP (vec[lane])
-    return gimple_build_assign (f.lhs, build_vec_dup (type, tmp1));
+    return gimple_build_assign (f.lhs (), build_vec_dup (f.ret_type, tmp1));
   }
 };
 
@@ -697,7 +1191,7 @@ public:
 
     // tmp1 = ~rhs
     auto tmp1 = f.force_val (fold_build1 (BIT_NOT_EXPR, type, rhs));
-    return gimple_build_assign (f.lhs, this->m_code, lhs, tmp1);
+    return gimple_build_assign (f.lhs (), this->m_code, lhs, tmp1);
   }
 };
 
@@ -712,7 +1206,6 @@ public:
     auto m = gimple_call_arg (f.call, 2);
 
     auto uint_type = TREE_TYPE (d);
-    auto ret_type = TREE_TYPE (f.lhs);
 
     // Cast to unsigned integer type if necessary.
     m = f.force_val (build_cast (uint_type, m));
@@ -727,7 +1220,7 @@ public:
     // tmp3 = m ^ ((m ^ n) & d)
     auto tmp3 = f.force_val (fold_build2 (BIT_XOR_EXPR, uint_type, m, tmp2));
 
-    return gimple_build_assign (f.lhs, build_cast (ret_type, tmp3));
+    return gimple_build_assign (f.lhs (), build_cast (f.ret_type, tmp3));
   }
 };
 
@@ -746,18 +1239,17 @@ public:
     auto n = gimple_call_arg (f.call, 0);
     auto m = gimple_call_arg (f.call, 1);
     auto a = gimple_call_arg (f.call, 2);
-    auto type = TREE_TYPE (f.lhs);
 
     // tmp1 = n ^ m
-    auto tmp1 = f.force_val (fold_build2 (BIT_XOR_EXPR, type, n, m));
+    auto tmp1 = f.force_val (fold_build2 (BIT_XOR_EXPR, f.ret_type, n, m));
 
     // lhs = (n ^ m) ^ a
-    return gimple_build_assign (f.lhs, BIT_XOR_EXPR, tmp1, a);
+    return gimple_build_assign (f.lhs (), BIT_XOR_EXPR, tmp1, a);
   }
 
   rtx expand (function_expander &e) const override
   {
-    return e.use_exact_insn (code_for_eor3q4 (e.args[0]->mode));
+    return e.use_exact_insn (code_for_eor3q4 (e.arg_mode (0)));
   }
 };
 
@@ -782,12 +1274,12 @@ public:
     auto tmp2 = f.force_val (fold_build2 (BIT_AND_EXPR, arg_type, m, tmp1));
 
     // lhs = n ^ (m & ~a)
-    return gimple_build_assign (f.lhs, BIT_XOR_EXPR, n, tmp2);
+    return gimple_build_assign (f.lhs (), BIT_XOR_EXPR, n, tmp2);
   }
 
   rtx expand (function_expander &e) const override
   {
-    return e.use_exact_insn (code_for_bcaxq4 (e.args[0]->mode));
+    return e.use_exact_insn (code_for_bcaxq4 (e.arg_mode (0)));
   }
 };
 
@@ -809,7 +1301,7 @@ public:
       fold_build2 (LROTATE_EXPR, arg_type, m, build_one_cst (arg_type)));
 
     // lhs = n ^ rotl (m, 1)
-    return gimple_build_assign (f.lhs, BIT_XOR_EXPR, n, tmp1);
+    return gimple_build_assign (f.lhs (), BIT_XOR_EXPR, n, tmp1);
   }
 
   rtx expand (function_expander &e) const override
@@ -830,18 +1322,31 @@ public:
     auto n = gimple_call_arg (f.call, 0);
     auto m = gimple_call_arg (f.call, 1);
     auto imm6 = gimple_call_arg (f.call, 2);
-    auto type = TREE_TYPE (f.lhs);
 
     // tmp1 = n ^ m
-    auto tmp1 = f.force_val (fold_build2 (BIT_XOR_EXPR, type, n, m));
+    auto tmp1 = f.force_val (fold_build2 (BIT_XOR_EXPR, f.ret_type, n, m));
 
     // lhs = rotr (n ^ m, imm6)
-    return gimple_build_assign (f.lhs, RROTATE_EXPR, tmp1, imm6);
+    return gimple_build_assign (f.lhs (), RROTATE_EXPR, tmp1, imm6);
   }
 
   rtx expand (function_expander &e) const override
   {
     return e.use_exact_insn (CODE_FOR_aarch64_xarqv2di);
+  }
+};
+
+struct gimple_widening_reduce : public gimple_function_base
+{
+  gimple *fold (gimple_folder &f) const override
+  {
+    auto arg = gimple_call_arg (f.call, 0);
+    auto ret_type = f.ret_type;
+    auto wide_type = build_128bit_vector_type (ret_type);
+    auto widened = f.force_val (
+      fold_build2 (WIDEN_SUM_EXPR, wide_type, arg, build_zero_cst (wide_type)));
+    auto call = build_ifn_call (f, IFN_REDUC_PLUS, f.ret_type, {widened});
+    return gimple_build_assign (f.lhs (), call);
   }
 };
 
@@ -858,7 +1363,6 @@ public:
 
   gimple *fold (gimple_folder &f) const override
   {
-    tree lhs_type = TREE_TYPE (f.lhs);
     auto_vec<tree> args{};
     for (unsigned i = 0; i < gimple_call_num_args (f.call); i++)
       {
@@ -870,8 +1374,8 @@ public:
 					 arg));
 	args.safe_push (arg);
       }
-    return gimple_build_assign (f.lhs, build_ifn_call (f, this->m_ifn, lhs_type,
-						       args));
+    return gimple_build_assign (f.lhs (), build_ifn_call (f, this->m_ifn,
+							  f.ret_type, args));
   }
 };
 
@@ -899,7 +1403,7 @@ public:
       std::swap (a, b);
 
     auto mask = this->m_mask_fn (f);
-    return gimple_build_assign (f.lhs, VEC_PERM_EXPR, a, b, mask);
+    return gimple_build_assign (f.lhs (), VEC_PERM_EXPR, a, b, mask);
   }
 };
 
@@ -924,9 +1428,8 @@ public:
     auto arg_type = TREE_TYPE (a);
     gcc_assert (types_compatible_p (arg_type, TREE_TYPE (b)));
 
-    auto tuple_type = TREE_TYPE (f.lhs);
-    auto tuple = build_var (tuple_type);
-    f.assign (tuple, build_clobber (tuple_type));
+    auto tuple = build_var (f.ret_type);
+    f.assign (tuple, build_clobber (f.ret_type));
     for (auto i = 0; i < 2; i++)
       {
 	auto mask = i == 0 ? this->m_mask_fn_1 (f) : this->m_mask_fn_2 (f);
@@ -935,7 +1438,7 @@ public:
 	build_tuple_set (f, tuple, size_int (i), permuted);
       }
 
-    return gimple_build_assign (f.lhs, tuple);
+    return gimple_build_assign (f.lhs (), tuple);
   }
 };
 
@@ -970,7 +1473,7 @@ public:
       parts[0] = e.args[m_table_arg];
     else
       {
-	machine_mode mode = GET_MODE (e.args[m_table_arg]);
+	machine_mode mode = e.arg_mode (m_table_arg);
 
 	gcc_assert ((N == 2 && mode == V2x8QImode)
 		    || (N == 3 && mode == V3x8QImode)
@@ -1071,9 +1574,9 @@ public:
     constexpr unsigned int table_arg = TBX ? 1 : 0;
     insn_code icode
       = TBX ? code_for_aarch64_qtbx (e.result_mode (),
-				     GET_MODE (e.args[table_arg]))
+				     e.arg_mode (table_arg))
 	    : code_for_aarch64_qtbl (e.result_mode (),
-				     GET_MODE (e.args[table_arg]));
+				     e.arg_mode (table_arg));
 
     return e.use_exact_insn (icode);
   }
@@ -1107,8 +1610,7 @@ public:
 
     /* Select the instruction based on the table and index modes.  */
     insn_code icode
-      = code_for_aarch64_lut (GET_MODE (table),
-			      GET_MODE (e.args[1]));
+      = code_for_aarch64_lut (GET_MODE (table), e.arg_mode (1));
 
     gcc_assert (icode != CODE_FOR_nothing);
 
@@ -1120,6 +1622,520 @@ public:
 
     return e.generate_insn (icode);
   }
+};
+
+/* Conversion types.  */
+enum class neon_cvt_kind
+{
+  cvt,
+  cvt_truncextend,
+  cvta,
+  cvtm,
+  cvtp,
+  cvtn,
+  cvtn_signed,
+  cvt_scalar,
+  cvt_signed_scalar,
+  cvta_scalar,
+  cvtm_scalar,
+  cvtp_scalar,
+  cvtn_scalar,
+  cvtn_signed_scalar,
+  cvt_n,
+  cvt_high,
+  cvtx,
+  cvtx_high,
+  cvtx_scalar,
+  cvtq_high,
+  cvtq_low
+};
+
+struct neon_cvt_mode_codes
+{
+  neon_cvt_kind kind;
+  machine_mode from_mode;
+  machine_mode to_mode;
+  insn_code icode;
+};
+
+#define CVT_MODE(KIND, FROM, TO, INSN) \
+  { neon_cvt_kind::KIND, E_##FROM##mode, E_##TO##mode, CODE_FOR_##INSN }
+
+static const neon_cvt_mode_codes neon_cvt_mode_table[] =
+{
+  CVT_MODE (cvt_high, V8HF, VOID, vec_unpacks_hi_v8hf),
+  CVT_MODE (cvt_high, V4SF, VOID, vec_unpacks_hi_v4sf),
+  CVT_MODE (cvt_high, V4HF, VOID, aarch64_float_truncate_hi_v8hf),
+  CVT_MODE (cvt_high, V2SF, VOID, aarch64_float_truncate_hi_v4sf),
+
+  CVT_MODE (cvtq_high, VOID, V8BF, aarch64_bfcvtn2v8bf),
+  CVT_MODE (cvtq_high, VOID, V4SF, aarch64_vbfcvt_highv8bf),
+
+  CVT_MODE (cvtq_low, V8BF, VOID, aarch64_vbfcvtv8bf),
+  CVT_MODE (cvtq_low, V4SF, VOID, aarch64_bfcvtn_qv8bf),
+
+  CVT_MODE (cvtx, VOID, VOID, aarch64_float_trunc_rodd_lo_v2sf),
+  CVT_MODE (cvtx_high, VOID, VOID, aarch64_float_trunc_rodd_hi_v4sf),
+  CVT_MODE (cvtx_scalar, VOID, VOID, aarch64_float_trunc_rodd_df),
+
+  CVT_MODE (cvt_truncextend, V4HF, VOID, extendv4hfv4sf2),
+  CVT_MODE (cvt_truncextend, V2SF, VOID, extendv2sfv2df2),
+  CVT_MODE (cvt_truncextend, V4SF, V4BF, aarch64_bfcvtnv4bf),
+  CVT_MODE (cvt_truncextend, V4SF, V4HF, truncv4sfv4hf2),
+  CVT_MODE (cvt_truncextend, V2DF, VOID, truncv2dfv2sf2),
+  CVT_MODE (cvt_truncextend, V4BF, VOID, aarch64_vbfcvtv4bf),
+
+  /* CVTA - round to nearest, ties away (unsigned).  */
+  CVT_MODE (cvta, V2SF, V2SI, lrounduv2sfv2si2),
+  CVT_MODE (cvta, V4SF, V4SI, lrounduv4sfv4si2),
+  CVT_MODE (cvta, V2DF, V2DI, lrounduv2dfv2di2),
+  CVT_MODE (cvta, V4HF, V4HI, lrounduv4hfv4hi2),
+  CVT_MODE (cvta, V8HF, V8HI, lrounduv8hfv8hi2),
+
+  /* CVTM - round towards minus infinity (unsigned).  */
+  CVT_MODE (cvtm, V2SF, V2SI, lflooruv2sfv2si2),
+  CVT_MODE (cvtm, V4SF, V4SI, lflooruv4sfv4si2),
+  CVT_MODE (cvtm, V2DF, V2DI, lflooruv2dfv2di2),
+  CVT_MODE (cvtm, V4HF, V4HI, lflooruv4hfv4hi2),
+  CVT_MODE (cvtm, V8HF, V8HI, lflooruv8hfv8hi2),
+
+  /* CVTP - round towards plus infinity (unsigned).  */
+  CVT_MODE (cvtp, V2SF, V2SI, lceiluv2sfv2si2),
+  CVT_MODE (cvtp, V4SF, V4SI, lceiluv4sfv4si2),
+  CVT_MODE (cvtp, V2DF, V2DI, lceiluv2dfv2di2),
+  CVT_MODE (cvtp, V4HF, V4HI, lceiluv4hfv4hi2),
+  CVT_MODE (cvtp, V8HF, V8HI, lceiluv8hfv8hi2),
+
+  /* CVTN - round to nearest, ties to even (signed).  */
+  CVT_MODE (cvtn_signed, V2SF, V2SI, lfrintnv2sfv2si2),
+  CVT_MODE (cvtn_signed, V4SF, V4SI, lfrintnv4sfv4si2),
+  CVT_MODE (cvtn_signed, V2DF, V2DI, lfrintnv2dfv2di2),
+  CVT_MODE (cvtn_signed, V4HF, V4HI, lfrintnv4hfv4hi2),
+  CVT_MODE (cvtn_signed, V8HF, V8HI, lfrintnv8hfv8hi2),
+
+  /* CVTN - round to nearest, ties to even (unsigned).  */
+  CVT_MODE (cvtn, V2SF, V2SI, lfrintnuv2sfv2si2),
+  CVT_MODE (cvtn, V4SF, V4SI, lfrintnuv4sfv4si2),
+  CVT_MODE (cvtn, V2DF, V2DI, lfrintnuv2dfv2di2),
+  CVT_MODE (cvtn, V4HF, V4HI, lfrintnuv4hfv4hi2),
+  CVT_MODE (cvtn, V8HF, V8HI, lfrintnuv8hfv8hi2),
+
+  /* CVTA scalar - round to nearest, ties away (unsigned).  */
+  CVT_MODE (cvta_scalar, DF, DI, lroundudfdi2),
+  CVT_MODE (cvta_scalar, DF, SI, lroundudfsi2),
+  CVT_MODE (cvta_scalar, SF, DI, lroundusfdi2),
+  CVT_MODE (cvta_scalar, SF, SI, lroundusfsi2),
+
+  /* CVTM scalar - round towards minus infinity (unsigned).  */
+  CVT_MODE (cvtm_scalar, DF, DI, lfloorudfdi2),
+  CVT_MODE (cvtm_scalar, DF, SI, lfloorudfsi2),
+  CVT_MODE (cvtm_scalar, SF, DI, lfloorusfdi2),
+  CVT_MODE (cvtm_scalar, SF, SI, lfloorusfsi2),
+
+  /* CVTP scalar - round towards plus infinity (unsigned).  */
+  CVT_MODE (cvtp_scalar, DF, DI, lceiludfdi2),
+  CVT_MODE (cvtp_scalar, DF, SI, lceiludfsi2),
+  CVT_MODE (cvtp_scalar, SF, DI, lceilusfdi2),
+  CVT_MODE (cvtp_scalar, SF, SI, lceilusfsi2),
+
+  /* CVTN scalar - round to nearest, ties to even (signed).  */
+  CVT_MODE (cvtn_signed_scalar, DF, DI, lfrintndfdi2),
+  CVT_MODE (cvtn_signed_scalar, DF, SI, lfrintndfsi2),
+  CVT_MODE (cvtn_signed_scalar, SF, DI, lfrintnsfdi2),
+  CVT_MODE (cvtn_signed_scalar, SF, SI, lfrintnsfsi2),
+
+  /* CVTN scalar - round to nearest, ties to even (unsigned).  */
+  CVT_MODE (cvtn_scalar, DF, DI, lfrintnudfdi2),
+  CVT_MODE (cvtn_scalar, DF, SI, lfrintnudfsi2),
+  CVT_MODE (cvtn_scalar, SF, DI, lfrintnusfdi2),
+  CVT_MODE (cvtn_scalar, SF, SI, lfrintnusfsi2),
+
+  /* CVT scalar - floating-point to integer (signed).  */
+  CVT_MODE (cvt_signed_scalar, SF, SI, fix_truncsfsi2),
+  CVT_MODE (cvt_signed_scalar, SF, DI, fix_truncsfdi2),
+  CVT_MODE (cvt_signed_scalar, DF, SI, fix_truncdfsi2),
+  CVT_MODE (cvt_signed_scalar, DF, DI, fix_truncdfdi2),
+
+  /* CVT scalar - floating-point to integer (unsigned).  */
+  CVT_MODE (cvt_scalar, SF, SI, fixuns_truncsfsi2),
+  CVT_MODE (cvt_scalar, SF, DI, fixuns_truncsfdi2),
+  CVT_MODE (cvt_scalar, DF, SI, fixuns_truncdfsi2),
+  CVT_MODE (cvt_scalar, DF, DI, fixuns_truncdfdi2),
+
+  /* CVT scalar - integer to floating-point (signed).  */
+  CVT_MODE (cvt_signed_scalar, SI, SF, floatsisf2),
+  CVT_MODE (cvt_signed_scalar, DI, SF, floatdisf2),
+  CVT_MODE (cvt_signed_scalar, SI, DF, floatsidf2),
+  CVT_MODE (cvt_signed_scalar, DI, DF, floatdidf2),
+
+  /* CVT scalar - integer to floating-point (unsigned).  */
+  CVT_MODE (cvt_scalar, SI, SF, floatunssisf2),
+  CVT_MODE (cvt_scalar, DI, SF, floatunsdisf2),
+  CVT_MODE (cvt_scalar, SI, DF, floatunssidf2),
+  CVT_MODE (cvt_scalar, DI, DF, floatunsdidf2),
+};
+
+#undef CVT_MODE
+
+/* Handler for above table.  */
+static insn_code
+get_neon_cvt_icode (neon_cvt_kind kind,
+		    machine_mode from_mode,
+		    machine_mode to_mode)
+{
+  for (const auto &entry : neon_cvt_mode_table)
+    if (entry.kind == kind
+	&& (entry.from_mode == E_VOIDmode
+	|| entry.from_mode == from_mode)
+	&& (entry.to_mode == E_VOIDmode
+	|| entry.to_mode == to_mode))
+      return entry.icode;
+
+  gcc_unreachable ();
+}
+
+/* Expand conversions between single-element 64-bit vectors using scalar
+   instructions.  Extract the scalar input, perform the conversion and
+   convert the scalar result back to the corresponding vector mode.  */
+static rtx
+build_64bit_cvt (auto_vec<rtx, 16> args, bool unsigned_p,
+		 bool float_p,
+		 neon_cvt_kind m_kind)
+{
+  machine_mode input_mode = float_p ? E_V1DImode : E_V1DFmode;
+  machine_mode scalar_input_mode = float_p ? E_DImode : E_DFmode;
+  machine_mode scalar_mode = float_p ? E_DFmode : E_DImode;
+  machine_mode target_mode = float_p ? E_V1DFmode : E_V1DImode;
+
+  rtx op = force_reg (input_mode, args[0]);
+  rtx scalar_in = gen_lowpart (scalar_input_mode, op);
+  rtx scalar_out = gen_reg_rtx (scalar_mode);
+
+  switch (m_kind)
+    {
+    case neon_cvt_kind::cvta:
+      if (unsigned_p)
+	emit_insn (gen_lroundudfdi2 (scalar_out, scalar_in));
+      else
+	emit_insn (gen_lrounddfdi2 (scalar_out, scalar_in));
+      break;
+
+    case neon_cvt_kind::cvtm:
+      if (unsigned_p)
+	emit_insn (gen_lfloorudfdi2 (scalar_out, scalar_in));
+      else
+	emit_insn (gen_lfloordfdi2 (scalar_out, scalar_in));
+      break;
+
+    case neon_cvt_kind::cvtp:
+      if (unsigned_p)
+	emit_insn (gen_lceiludfdi2 (scalar_out, scalar_in));
+      else
+	emit_insn (gen_lceildfdi2 (scalar_out, scalar_in));
+      break;
+
+    case neon_cvt_kind::cvtn:
+      if (unsigned_p)
+	emit_insn (gen_lfrintnudfdi2 (scalar_out, scalar_in));
+      else
+	emit_insn (gen_lfrintndfdi2 (scalar_out, scalar_in));
+      break;
+
+    case neon_cvt_kind::cvt_n:
+      if (float_p)
+	{
+	  if (unsigned_p)
+	    emit_insn (gen_ucvtfdi3 (scalar_out, scalar_in, args[1]));
+	  else
+	    emit_insn (gen_scvtfdi3 (scalar_out, scalar_in, args[1]));
+	}
+      else
+	{
+	  if (unsigned_p)
+	    emit_insn (gen_fcvtzudf3 (scalar_out, scalar_in, args[1]));
+	  else
+	    emit_insn (gen_fcvtzsdf3 (scalar_out, scalar_in, args[1]));
+	}
+      break;
+
+    default:
+      gcc_unreachable ();
+    }
+  /* Put the scalar result back into a V1DI.  */
+
+  rtx target = gen_reg_rtx (target_mode);
+
+  emit_move_insn (target,
+		  simplify_gen_subreg (target_mode,
+				       scalar_out,
+				       scalar_mode, 0));
+
+  return target;
+}
+
+/* Implement the vector vcvt intrinsics, including rounding, widening and
+   narrowing conversions.  Fold conversions between single-element vectors
+   to scalar operations where possible.  */
+class gimple_cvt : public gimple_function_base
+{
+public:
+  constexpr gimple_cvt (neon_cvt_kind kind)
+    : m_kind (kind)
+  {}
+
+  gimple *fold (gimple_folder &f) const override
+  {
+    tree arg = gimple_call_arg (f.call, 0);
+    tree arg_type = TREE_TYPE (arg);
+    tree ret_type = f.ret_type;
+    const auto &to = f.type_suffix (0);
+    const auto &from = f.type_suffix (1);
+    if (!VECTOR_TYPE_P (arg_type) || !VECTOR_TYPE_P (ret_type))
+      return nullptr;
+    if (one_element_vector_type_p (arg_type)
+        && one_element_vector_type_p (ret_type)
+	&& m_kind == neon_cvt_kind::cvt)
+      {
+	auto ret_elem_type = TREE_TYPE (ret_type);
+
+	auto scalar_arg
+	  = f.force_val (build_lane_get (arg, size_zero_node));
+	tree_code code;
+
+	if (to.integer_p && from.float_p)
+	  code = FIX_TRUNC_EXPR;
+	else if (to.float_p && from.integer_p)
+	  code = FLOAT_EXPR;
+	else
+	  gcc_unreachable ();
+
+	tree scalar_result
+	  = f.force_val (fold_build1 (code, ret_elem_type, scalar_arg));
+
+	return gimple_build_assign
+	  (f.lhs (), build_vec_dup (ret_type, scalar_result));
+      }
+    return nullptr;
+  }
+
+  rtx expand (function_expander &e) const override
+  {
+    machine_mode to_mode = e.result_mode ();
+    machine_mode from_mode = e.arg_mode (0);
+    neon_cvt_kind kind = m_kind;
+    insn_code icode;
+
+    const auto &to = e.type_suffix (0);
+    const auto &from = e.type_suffix (1);
+
+    convert_optab optab;
+
+    if ((from_mode == V1DFmode || from_mode == V1DImode)
+	&& kind != neon_cvt_kind::cvt)
+      return build_64bit_cvt (e.args, to.unsigned_p, to.float_p, kind);
+
+    if (to.element_bits != from.element_bits)
+      {
+	if (kind == neon_cvt_kind::cvt)
+	  kind = neon_cvt_kind::cvt_truncextend;
+	icode = get_neon_cvt_icode (kind, from_mode, to_mode);
+	return e.use_exact_insn (icode);
+      }
+
+    if (to.float_p)
+      {
+	gcc_assert (kind == neon_cvt_kind::cvt);
+	optab = from.unsigned_p ? ufloat_optab : sfloat_optab;
+      }
+    else
+      {
+	switch (kind)
+	  {
+	  case neon_cvt_kind::cvt:
+	    optab = to.unsigned_p ? ufix_optab : sfix_optab;
+	    break;
+
+	  case neon_cvt_kind::cvta:
+	    if (to.unsigned_p)
+	      {
+		icode = get_neon_cvt_icode (kind, from_mode, to_mode);
+		return e.use_exact_insn (icode);
+	      }
+	    else
+	      optab = lround_optab;
+	    break;
+
+	  case neon_cvt_kind::cvtm:
+	    if (to.unsigned_p)
+	      {
+		icode = get_neon_cvt_icode (kind, from_mode, to_mode);
+		return e.use_exact_insn (icode);
+	      }
+	    else
+	      optab = lfloor_optab;
+	    break;
+
+	  case neon_cvt_kind::cvtp:
+	    if (to.unsigned_p)
+	      {
+		icode = get_neon_cvt_icode (kind, from_mode, to_mode);
+		return e.use_exact_insn (icode);
+	      }
+	    else
+	      optab = lceil_optab;
+	    break;
+
+	  case neon_cvt_kind::cvtn:
+	    if (!to.unsigned_p)
+	      {
+		kind = neon_cvt_kind::cvtn_signed;
+	      }
+	    icode = get_neon_cvt_icode (kind, from_mode, to_mode);
+	    return e.use_exact_insn (icode);
+
+	  default:
+	    gcc_unreachable ();
+	  }
+      }
+
+    icode = convert_optab_handler (optab, to_mode, from_mode);
+    gcc_assert (icode != CODE_FOR_nothing);
+    return e.use_exact_insn (icode);
+  }
+
+private:
+  neon_cvt_kind m_kind;
+};
+
+/* Implement the scalar vcvt intrinsics, including conversions between
+   floating-point and integer types with different rounding modes.  */
+class gimple_cvt_scalar : public gimple_function_base
+{
+public:
+  constexpr gimple_cvt_scalar (neon_cvt_kind kind)
+    : m_kind (kind)
+  {}
+
+  gimple *fold (gimple_folder &) const override
+  {
+    return nullptr;
+  }
+
+  rtx expand (function_expander &e) const override
+  {
+    machine_mode to_mode = e.result_mode ();
+    machine_mode from_mode = e.arg_mode (0);
+    insn_code icode;
+    neon_cvt_kind kind = m_kind;
+
+    const auto &to = e.type_suffix (0);
+    const auto &from = e.type_suffix (1);
+
+    bool unsigned_p = to.float_p
+		    ? from.unsigned_p
+		    : to.unsigned_p;
+
+    convert_optab optab;
+    switch (kind)
+      {
+      case neon_cvt_kind::cvt_scalar:
+	if (!unsigned_p)
+	  {
+	    kind = neon_cvt_kind::cvt_signed_scalar;
+	  }
+	icode = get_neon_cvt_icode (kind, from_mode, to_mode);
+	return e.use_exact_insn (icode);
+	break;
+
+      case neon_cvt_kind::cvta_scalar:
+	if (to.unsigned_p)
+	  {
+	    icode = get_neon_cvt_icode (kind, from_mode, to_mode);
+	    return e.use_exact_insn (icode);
+	  }
+	else
+	  optab = lround_optab;
+	break;
+
+      case neon_cvt_kind::cvtm_scalar:
+	if (to.unsigned_p)
+	  {
+	    icode = get_neon_cvt_icode (kind, from_mode, to_mode);
+	    return e.use_exact_insn (icode);
+	  }
+	else
+	  optab = lfloor_optab;
+	break;
+
+      case neon_cvt_kind::cvtp_scalar:
+	if (to.unsigned_p)
+	  {
+	    icode = get_neon_cvt_icode (kind, from_mode, to_mode);
+	    return e.use_exact_insn (icode);
+	  }
+	else
+	  optab = lceil_optab;
+	break;
+
+      case neon_cvt_kind::cvtn_scalar:
+	if (!to.unsigned_p)
+	  {
+	    kind = neon_cvt_kind::cvtn_signed_scalar;
+	  }
+	icode = get_neon_cvt_icode (kind, from_mode, to_mode);
+	return e.use_exact_insn (icode);
+
+      default:
+	gcc_unreachable ();
+      }
+
+    icode = convert_optab_handler (optab, to_mode, from_mode);
+    gcc_assert (icode != CODE_FOR_nothing);
+    return e.use_exact_insn (icode);
+  }
+
+private:
+  neon_cvt_kind m_kind;
+};
+
+/* Implement the vcvt_n intrinsics, which convert between floating-point
+   and fixed-point representations using an immediate scaling factor.  */
+class gimple_cvt_n : public gimple_function_base
+{
+public:
+  constexpr gimple_cvt_n (neon_cvt_kind kind)
+    : m_kind (kind)
+  {}
+
+  gimple *fold (gimple_folder &) const override
+  {
+    return nullptr;
+  }
+
+  rtx expand (function_expander &e) const override
+  {
+    machine_mode from_mode = e.arg_mode (0);
+    const auto &to = e.type_suffix (0);
+    const auto &from = e.type_suffix (1);
+
+    bool unsigned_p = to.float_p ? from.unsigned_p : to.unsigned_p;
+
+    if (from_mode == V1DFmode || from_mode == V1DImode)
+      return build_64bit_cvt (e.args, unsigned_p, to.float_p, m_kind);
+
+    insn_code icode;
+    if (to.float_p)
+      icode = code_for_cvtf3 (unsigned_p ? UNSPEC_UCVTF : UNSPEC_SCVTF,
+			      from_mode);
+    else
+      icode = code_for_fcvt3 (unsigned_p ? UNSPEC_FCVTZU : UNSPEC_FCVTZS,
+			      from_mode);
+
+    return e.use_exact_insn (icode);
+  }
+
+private:
+  neon_cvt_kind m_kind;
 };
 
 tree
@@ -1257,9 +2273,79 @@ struct gimple_reinterpret : public gimple_function_base
   gimple *fold (gimple_folder &f) const override
   {
     auto input = gimple_call_arg (f.call, 0);
-    auto ret_type = TREE_TYPE (f.lhs);
-    auto reinterpret = fold_build1 (VIEW_CONVERT_EXPR, ret_type, input);
-    return gimple_build_assign (f.lhs, reinterpret);
+    auto reinterpret = fold_build1 (VIEW_CONVERT_EXPR, f.ret_type, input);
+    return gimple_build_assign (f.lhs (), reinterpret);
+  }
+};
+
+/* Complex multiply-accumulate.  KIND selects between the plain form and the
+   lane forms.  */
+template <arith_kind kind = arith_kind::normal>
+class gimple_fcmla : public gimple_function_base
+{
+  int m_unspec;
+
+  rtx expand_lane (function_expander &e) const
+  {
+    auto mode = e.result_mode ();
+    auto lane_mode = e.arg_mode (2);
+    auto index = INTVAL (e.args[3]);
+
+    /* With a 128-bit indexed vector and a 64-bit result, the instruction can
+       index only the low 64 bits of that vector, so reduce it to the half
+       that INDEX names and make INDEX relative to that half.  */
+    if (known_gt (GET_MODE_SIZE (lane_mode), GET_MODE_SIZE (mode)))
+      {
+	/* The argument can be a constant or a MEM, but selecting a half of it
+	   below needs a register.  */
+	e.args[2] = force_reg (lane_mode, e.args[2]);
+
+	auto pairs_per_half = GET_MODE_NUNITS (mode).to_constant () / 2;
+	if (index < pairs_per_half)
+	  e.args[2] = force_lowpart_subreg (mode, e.args[2], lane_mode);
+	else
+	  {
+	    /* aarch64 has no subreg for the high half of a vector register,
+	       so force_highpart_subreg cannot select it.  Extract it as a
+	       DImode element instead.  */
+	    auto elems = force_subreg (V2DImode, e.args[2], lane_mode, 0);
+	    auto high = gen_reg_rtx (DImode);
+	    auto high_index = gen_int_mode (BYTES_BIG_ENDIAN ? 0 : 1, SImode);
+	    emit_insn (gen_aarch64_get_lane (V2DImode, high, elems,
+					     high_index));
+	    e.args[2] = force_subreg (mode, high, DImode, 0);
+	    index -= pairs_per_half;
+	  }
+	lane_mode = mode;
+      }
+
+    /* INDEX numbers the complex values of the indexed vector in architectural
+       order, whereas the patterns take a GCC vector lane number and convert it
+       back when printing the instruction.  */
+    auto pairs = GET_MODE_NUNITS (lane_mode).to_constant () / 2;
+    e.args[3] = gen_int_mode (ENDIAN_LANE_N (pairs, index), SImode);
+
+    /* A 128-bit result with a 64-bit indexed vector has its own pattern.  */
+    if (known_lt (GET_MODE_SIZE (lane_mode), GET_MODE_SIZE (mode)))
+      return e.use_exact_insn (code_for_aarch64_fcmlaq_lane (m_unspec, mode));
+
+    /* V2SF holds one pair of elements, so its form of the pattern drops the
+       index and prints the unindexed instruction.  */
+    return e.use_exact_insn (code_for_aarch64_fcmla_lane (m_unspec, mode));
+  }
+
+public:
+  constexpr gimple_fcmla (int unspec) : m_unspec (unspec) {}
+
+  gimple *fold (gimple_folder &) const override { return nullptr; }
+
+  rtx expand (function_expander &e) const override
+  {
+    if (kind == arith_kind::lane)
+      return expand_lane (e);
+
+    return e.use_exact_insn (code_for_aarch64_fcmla (m_unspec,
+						     e.result_mode ()));
   }
 };
 
@@ -1272,9 +2358,9 @@ struct gimple_abs : public gimple_function_base
 
     if (!FLOAT_TYPE_P (arg_type))
       return gimple_build_assign (
-	f.lhs, build_cast (arg_type,
-			   f.force_val (fold_build1 (
-			     ABSU_EXPR, unsigned_type_for (arg_type), arg))));
+	f.lhs (), build_cast (arg_type, f.force_val (fold_build1 (
+					  ABSU_EXPR,
+					  unsigned_type_for (arg_type), arg))));
 
     auto ret = fold_build1 (ABS_EXPR, arg_type, arg);
     return this->maybe_optimization_barrier (f, ret);
@@ -1293,11 +2379,7 @@ build_abs_diff (gimple_folder &f, tree lhs, tree rhs)
     return fold_build1 (ABS_EXPR, type,
 			f.force_val (fold_build2 (MINUS_EXPR, type, lhs, rhs)));
 
-  auto ret = build_var (type);
-  auto call = gimple_build_call_internal (IFN_ABD, 2, lhs, rhs);
-  gimple_seq_add_stmt_without_update (&f.stmts, call);
-  gimple_call_set_lhs (call, ret);
-  return ret;
+  return build_ifn_call (f, IFN_ABD, type, {lhs, rhs});
 }
 
 template<bool accumulate>
@@ -1311,20 +2393,41 @@ struct gimple_abs_diff : public gimple_function_base
     if (accumulate)
       {
 	auto acc = gimple_call_arg (f.call, 0);
-	ret = fold_build2 (PLUS_EXPR, TREE_TYPE (acc), acc, ret);
+	auto type = TREE_TYPE (acc);
+	/* The accumulation wraps, so do it in the unsigned type to avoid
+	   introducing signed overflow.  */
+	auto uns_type = unsigned_type_for (type);
+	ret = f.force_val (fold_build2 (PLUS_EXPR, uns_type,
+					f.force_val (build_cast (uns_type, acc)),
+					f.force_val (build_cast (uns_type, ret))));
+	ret = build_cast (type, ret);
       }
 
     return this->maybe_optimization_barrier (f, ret);
   }
 };
 
-/* FP16 matrix-multiply accumulate (widening and non-widening).  */
+/* Matrix-multiply accumulate: the FP16 forms (widening and non-widening) and
+   the 8-bit integer ones, which are a different instruction whose unspec also
+   carries the signedness of each input.  */
+template <int unspec = UNSPEC_NONE>
 class vmmlaq_impl : public function_base
 {
 public:
   rtx expand (function_expander &e) const override
   {
-    return e.use_exact_insn (code_for_aarch64_fmmlaq (e.result_mode ()));
+    if (unspec != UNSPEC_NONE)
+      return e.use_exact_insn (code_for_aarch64_simd_mmlav16qi (unspec));
+
+    auto mode = e.result_mode ();
+    if (mode == E_V4SImode)
+      {
+	auto sign
+	  = e.type_suffix (0).unsigned_p ? UNSPEC_UMATMUL : UNSPEC_SMATMUL;
+	return e.use_exact_insn (code_for_aarch64_simd_mmlav16qi (sign));
+      }
+
+    return e.use_exact_insn (code_for_aarch64_fmmlaq (mode));
   }
 };
 
@@ -1339,7 +2442,6 @@ struct multiply_accumulate : public gimple_function_base
     tree lhs = gimple_call_arg (f.call, 1);
     tree rhs = gimple_call_arg (f.call, 2);
     tree lane_index;
-    tree ret_type = TREE_TYPE (f.lhs);
 
     switch (kind)
       {
@@ -1353,38 +2455,38 @@ struct multiply_accumulate : public gimple_function_base
       case arith_kind::lane:
 	lane_index = gimple_call_arg (f.call, 3);
 	rhs = f.force_val (build_lane_get (rhs, lane_index));
-	if (VECTOR_TYPE_P (ret_type))
+	if (VECTOR_TYPE_P (f.ret_type))
 	  rhs = f.force_val (build_vec_dup (TREE_TYPE (lhs), rhs));
 	break;
       }
 
     tree_code code = negate ? MINUS_EXPR : PLUS_EXPR;
-    if (FLOAT_TYPE_P (ret_type))
+    if (FLOAT_TYPE_P (f.ret_type))
       {
 	/* Use a PAREN_EXPR (equivalent to C's `__builtin_assoc_barrier`) to
 	   prevent floating-point add and mul being transformed to an FMA.  */
-	auto mul = f.force_val (fold_build2 (MULT_EXPR, ret_type, lhs, rhs));
-	auto paren = f.force_val (fold_build1 (PAREN_EXPR, ret_type, mul));
-	auto addsub = f.force_val (fold_build2 (code, ret_type, acc, paren));
+	auto mul = f.force_val (fold_build2 (MULT_EXPR, f.ret_type, lhs, rhs));
+	auto paren = f.force_val (fold_build1 (PAREN_EXPR, f.ret_type, mul));
+	auto addsub = f.force_val (fold_build2 (code, f.ret_type, acc, paren));
 	return this->maybe_optimization_barrier (f, addsub);
       }
-    else if (!TYPE_UNSIGNED (ret_type))
+    else if (!TYPE_UNSIGNED (f.ret_type))
       {
 	/* Convert signed inputs to unsigned first, to avoid undefined behaviour
 	   on overflow.  */
-	auto signed_type = ret_type;
+	auto signed_type = f.ret_type;
 	auto unsigned_type = unsigned_type_for (signed_type);
 	lhs = f.force_val (build_cast (unsigned_type, lhs));
 	rhs = f.force_val (build_cast (unsigned_type, rhs));
 	acc = f.force_val (build_cast (unsigned_type, acc));
 	auto mul = f.force_val (fold_build2 (MULT_EXPR, unsigned_type, lhs, rhs));
 	auto addsub = f.force_val (fold_build2 (code, unsigned_type, acc, mul));
-	return gimple_build_assign (f.lhs, build_cast (signed_type, addsub));
+	return gimple_build_assign (f.lhs (), build_cast (signed_type, addsub));
       }
     else
       {
-	auto mul = f.force_val (fold_build2 (MULT_EXPR, ret_type, lhs, rhs));
-	return gimple_build_assign (f.lhs, code, acc, mul);
+	auto mul = f.force_val (fold_build2 (MULT_EXPR, f.ret_type, lhs, rhs));
+	return gimple_build_assign (f.lhs (), code, acc, mul);
       }
   }
 };
@@ -1400,7 +2502,6 @@ struct gimple_fused_mla : public gimple_function_base
     tree lhs = gimple_call_arg (f.call, 1);
     tree rhs = gimple_call_arg (f.call, 2);
     tree lane_index;
-    tree ret_type = TREE_TYPE (f.lhs);
 
     switch (kind)
       {
@@ -1414,21 +2515,60 @@ struct gimple_fused_mla : public gimple_function_base
       case arith_kind::lane:
 	lane_index = gimple_call_arg (f.call, 3);
 	rhs = f.force_val (build_lane_get (rhs, lane_index));
-	if (VECTOR_TYPE_P (ret_type))
+	if (VECTOR_TYPE_P (f.ret_type))
 	  rhs = f.force_val (build_vec_dup (TREE_TYPE (lhs), rhs));
 	break;
       }
 
-    auto_vec<tree> args{};
-    args.safe_push (lhs);
-    args.safe_push (rhs);
-    args.safe_push (acc);
-    auto ret = build_ifn_call (f, negate ? IFN_FNMA : IFN_FMA, ret_type, args);
+    auto ret = build_ifn_call (f, negate ? IFN_FNMA : IFN_FMA, f.ret_type,
+			       {lhs, rhs, acc});
     return this->maybe_optimization_barrier (f, ret);
   }
 };
 template <arith_kind kind> using gimple_fma = gimple_fused_mla<kind, false>;
 template <arith_kind kind> using gimple_fms = gimple_fused_mla<kind, true>;
+
+// vqneg (x) == vqsub (0, x)
+struct gimple_saturating_neg : public gimple_function_base
+{
+  gimple *fold (gimple_folder &f) const override
+  {
+    auto ret_type = TREE_TYPE (f.lhs ());
+    auto arg = gimple_call_arg (f.call, 0);
+    auto zero = build_zero_cst (ret_type);
+    auto call = build_ifn_call (f, IFN_SAT_SUB, ret_type, {zero, arg});
+    return gimple_build_assign (f.lhs (), call);
+  }
+};
+
+struct gimple_saturating_abs : public gimple_function_base
+{
+  rtx expand (function_expander &e) const override
+  {
+    auto &arg = e.args[0];
+    auto mode = e.result_mode ();
+    auto singleton_p = (mode == V1DImode);
+
+    if (singleton_p)
+      {
+	arg = force_lowpart_subreg (DImode, arg, V1DImode);
+	mode = DImode;
+      }
+
+    auto ret = gen_reg_rtx (mode);
+    arg = force_reg (mode, arg);
+    emit_insn (gen_rtx_SET (ret, gen_rtx_SS_ABS (mode, arg)));
+
+    if (singleton_p)
+      ret = force_lowpart_subreg (V1DImode, ret, DImode);
+
+    return ret;
+  }
+
+  gimple *fold (gimple_folder &) const override { return nullptr; }
+};
+
+
 
 template <bool min_p>
 struct gimple_minmax : public gimple_function_base
@@ -1446,6 +2586,9 @@ struct gimple_minmax : public gimple_function_base
 	ret_mode = DFmode;
       }
 
+    for (int i = 0; i < 2; i++)
+      e.args[i] = force_reg (ret_mode, e.args[i]);
+
     auto ret = gen_reg_rtx (ret_mode);
     auto args = gen_rtvec_v (e.args.length (), e.args.address ());
     emit_insn (gen_rtx_SET (ret, gen_rtx_UNSPEC (ret_mode, args, unspec)));
@@ -1460,10 +2603,10 @@ struct gimple_minmax : public gimple_function_base
   {
     auto lhs = gimple_call_arg (f.call, 0);
     auto rhs = gimple_call_arg (f.call, 1);
-    auto ret_type = TREE_TYPE (f.lhs);
-    if (FLOAT_TYPE_P (ret_type))
+    if (FLOAT_TYPE_P (f.ret_type))
       return nullptr;
-    return gimple_build_assign (f.lhs, min_p ? MIN_EXPR : MAX_EXPR, lhs, rhs);
+    return gimple_build_assign (f.lhs (), min_p ? MIN_EXPR : MAX_EXPR, lhs,
+				rhs);
   }
 };
 
@@ -1472,7 +2615,7 @@ struct gimple_reduce_minmax : public gimple_function_base
 {
   rtx expand (function_expander &e) const override
   {
-    auto arg_mode = e.args[0]->mode;
+    auto arg_mode = e.arg_mode (0);
     auto unspec = min_p ? UNSPEC_FMINV : UNSPEC_FMAXV;
     auto icode = code_for_reduc_scal (unspec, arg_mode);
 
@@ -1483,14 +2626,12 @@ struct gimple_reduce_minmax : public gimple_function_base
   gimple *fold (gimple_folder &f) const override
   {
     auto arg = gimple_call_arg (f.call, 0);
-    auto ret_type = TREE_TYPE (f.lhs);
-    if (FLOAT_TYPE_P (ret_type))
+    if (FLOAT_TYPE_P (f.ret_type))
       return nullptr;
 
-    auto_vec<tree> args{};
-    args.safe_push (arg);
     auto ifn = min_p ? IFN_REDUC_MIN : IFN_REDUC_MAX;
-    return gimple_build_assign (f.lhs, build_ifn_call (f, ifn, ret_type, args));
+    return gimple_build_assign (f.lhs (),
+				build_ifn_call (f, ifn, f.ret_type, {arg}));
   }
 };
 
@@ -1504,7 +2645,7 @@ struct gimple_load_store_multiple : public gimple_function_base
 
   rtx expand (function_expander &e) const override
   {
-    auto tuple_mode = load_p ? e.result_mode () : e.args[1]->mode;
+    auto tuple_mode = load_p ? e.result_mode () : e.arg_mode (1);
     auto &ptr_arg = e.args[0];
     ptr_arg = gen_rtx_MEM (tuple_mode, e.convert_to_pmode (ptr_arg));
     auto icode = load_p ? code_for_aarch64_simd_load_multiple (tuple_mode)
@@ -1517,14 +2658,15 @@ struct gimple_load_store_multiple : public gimple_function_base
   {
     auto ptr = gimple_call_arg (f.call, 0);
     auto mem_type
-      = load_p ? TREE_TYPE (f.lhs) : TREE_TYPE (gimple_call_arg (f.call, 1));
+      = load_p ? f.ret_type : TREE_TYPE (gimple_call_arg (f.call, 1));
 
     /* LD1x1 and LDR are just a normal load.  */
     if (load_p && !AGGREGATE_TYPE_P (mem_type))
       {
 	if (VECTOR_TYPE_P (mem_type))
 	  aarch64_record_vector_load_arg (ptr);
-	return gimple_build_assign (f.lhs, aarch64_dereference (ptr, mem_type));
+	return gimple_build_assign (f.lhs (),
+				    aarch64_dereference (ptr, mem_type));
       }
 
     /* ST1x1 and STR are just a normal store.  */
@@ -1557,18 +2699,17 @@ public:
 
   gimple *fold (gimple_folder &f) const override
   {
-    auto type = TREE_TYPE (f.lhs);
     int first = first_shift_arg ();
     auto val = gimple_call_arg (f.call, first);
     auto amount = gimple_call_arg (f.call, first + 1);
 
     auto shifted = m_code == LSHIFT_EXPR
-		     ? fold_build2 (LSHIFT_EXPR, type, val, amount)
-		     : build_shift_right (type, val, amount);
+		     ? fold_build2 (LSHIFT_EXPR, f.ret_type, val, amount)
+		     : build_shift_right (f.ret_type, val, amount);
 
     /* Non-accumulating intrinsic.  */
     if (m_acc_code == ERROR_MARK)
-      return gimple_build_assign (f.lhs, shifted);
+      return gimple_build_assign (f.lhs (), shifted);
 
     /* Accumulating intrinsic.  */
     auto acc = gimple_call_arg (f.call, 0);
@@ -1576,17 +2717,16 @@ public:
 
     /* Accumulate in an unsigned type so that signed overflow wraps as the
        ACLE requires.  */
-    auto utype = type;
-    if (!TYPE_UNSIGNED (type))
+    auto utype = f.ret_type;
+    if (!TYPE_UNSIGNED (f.ret_type))
       {
-	utype = unsigned_type_for (type);
+	utype = unsigned_type_for (f.ret_type);
 	acc = f.force_val (build_cast (utype, acc));
 	shifted = f.force_val (build_cast (utype, shifted));
       }
 
-    return gimple_build_assign (
-      f.lhs, build_cast (type, f.force_val (fold_build2 (m_acc_code, utype, acc,
-							 shifted))));
+    auto acc_expr = f.force_val (fold_build2 (m_acc_code, utype, acc, shifted));
+    return gimple_build_assign (f.lhs (), build_cast (f.ret_type, acc_expr));
   }
 };
 
@@ -1613,13 +2753,13 @@ public:
       return nullptr;
 
     if (!wi::neg_p (wcst))
-      return gimple_build_assign (f.lhs, LSHIFT_EXPR, val, amount);
+      return gimple_build_assign (f.lhs (), LSHIFT_EXPR, val, amount);
 
     /* A negative amount shifts right by its magnitude.  */
     auto rhs
       = build_uniform_cst (TREE_TYPE (amount),
 			   wide_int_to_tree (TREE_TYPE (cst), wi::abs (wcst)));
-    return gimple_build_assign (f.lhs, RSHIFT_EXPR, val, rhs);
+    return gimple_build_assign (f.lhs (), RSHIFT_EXPR, val, rhs);
   }
 };
 
@@ -1633,7 +2773,7 @@ struct gimple_load_store_interleaved : public gimple_function_base
 
   rtx expand (function_expander &e) const override
   {
-    auto tuple_mode = load_p ? e.result_mode () : e.args[1]->mode;
+    auto tuple_mode = load_p ? e.result_mode () : e.arg_mode (1);
     insn_code icode;
 
     auto &ptr_arg = e.args[0];
@@ -1660,7 +2800,8 @@ struct gimple_load_store_interleaved : public gimple_function_base
   gimple *fold (gimple_folder &f) const override
   {
     auto ptr = gimple_call_arg (f.call, 0);
-    auto tuple_type = load_p ? TREE_TYPE (f.lhs) : TREE_TYPE (gimple_call_arg (f.call, 1));
+    auto tuple_type
+      = load_p ? f.ret_type : TREE_TYPE (gimple_call_arg (f.call, 1));
     auto array_type = TREE_TYPE (tuple_type_field (tuple_type));
     auto vec_type = TREE_TYPE (array_type);
 
@@ -1674,11 +2815,8 @@ struct gimple_load_store_interleaved : public gimple_function_base
     if (load_p)
       {
 	/* lhs = VIEW_CONVERT (.LOAD_LANES (*ptr)) */
-	auto array = build_var (array_type);
-	auto call = gimple_build_call_internal (IFN_LOAD_LANES, 1, deref);
-	gimple_seq_add_stmt_without_update (&f.stmts,call);
-	gimple_call_set_lhs (call, array);
-	return gimple_build_assign (f.lhs, build_cast (tuple_type, array));
+	auto call = build_ifn_call (f, IFN_LOAD_LANES, array_type, {deref});
+	return gimple_build_assign (f.lhs (), build_cast (tuple_type, call));
       }
     else
       {
@@ -1703,7 +2841,7 @@ public:
 
   rtx expand (function_expander &e) const override
   {
-    auto tuple_mode = load_p ? e.result_mode () : e.args[1]->mode;
+    auto tuple_mode = load_p ? e.result_mode () : e.arg_mode (1);
     auto &ptr_arg = e.args[0];
     ptr_arg = gen_rtx_MEM (BLKmode, e.convert_to_pmode (ptr_arg));
     set_mem_size (ptr_arg, GET_MODE_SIZE (GET_MODE_INNER (tuple_mode))
@@ -1728,7 +2866,7 @@ public:
 	auto deref = aarch64_dereference (ptr, elem_type);
 	if (load_p)
 	  /* tuple[lane] = *ptr;  */
-	  return gimple_build_assign (f.lhs,
+	  return gimple_build_assign (f.lhs (),
 				      build_lane_set (tuple, index,
 						      f.force_val (deref)));
 	else
@@ -1752,7 +2890,7 @@ public:
 
   rtx expand (function_expander &e) const override
   {
-    auto tuple_mode = load_p ? e.result_mode () : e.args[1]->mode;
+    auto tuple_mode = load_p ? e.result_mode () : e.arg_mode (1);
     auto &ptr_arg = e.args[0];
     ptr_arg = e.convert_to_pmode (ptr_arg);
     auto icode = load_p ? code_for_aarch64_vec_ldap1_lane (tuple_mode)
@@ -1786,20 +2924,532 @@ struct gimple_load_dup : public gimple_function_base
   gimple *fold (gimple_folder &f) const override
   {
     auto ptr = gimple_call_arg (f.call, 0);
-    auto ret_type = TREE_TYPE (f.lhs);
     auto elem_type = this->memory_scalar_type (f);
-    auto vec_count = tuple_len (ret_type);
+    auto vec_count = tuple_len (f.ret_type);
 
     if (vec_count == 1)
       {
 	/* lhs = dup (*ptr)  */
 	auto load = f.force_val (aarch64_dereference (ptr, elem_type));
-	return gimple_build_assign (f.lhs, build_vec_dup (ret_type, load));
+	return gimple_build_assign (f.lhs (),
+				    build_vec_dup (f.ret_type, load));
       }
 
     return nullptr;
   }
 };
+
+enum class compare_kind
+{
+  normal,
+  zero,
+  abs,
+  tst,
+};
+
+/* Perform a comparison, M_CODE, between the LHS and RHS.
+  Arguments are prepared according to KIND:
+  * compare_kind::normal:      LHS <=> RHS
+  * compare_kind::zero:	       LHS <=> 0
+  * compare_kind::abs:   abs (LHS) <=> abs (RHS)
+  * compare_kind::tst: (LHS & RHS) <=> 0.  */
+template <compare_kind KIND>
+class gimple_compare_base : public gimple_function_base
+{
+  tree_code m_code;
+
+public:
+  constexpr gimple_compare_base (tree_code code) : m_code (code)
+      {}
+
+  gimple *fold (gimple_folder &f) const override
+  {
+    auto lhs = gimple_call_arg (f.call, 0);
+    auto rhs = KIND == compare_kind::zero ? build_zero_cst (TREE_TYPE (lhs))
+					  : gimple_call_arg (f.call, 1);
+
+    auto ret_type = TREE_TYPE (f.lhs ());
+    auto arg_type = TREE_TYPE (lhs);
+    auto cmp_type = truth_type_for (arg_type);
+
+    if (KIND == compare_kind::abs)
+      {
+	lhs = f.force_val (fold_build1 (ABS_EXPR, arg_type, lhs));
+	rhs = f.force_val (fold_build1 (ABS_EXPR, arg_type, rhs));
+      }
+
+    tree cmp;
+    if (KIND == compare_kind::tst)
+      {
+	cmp = f.force_val (fold_build2 (BIT_AND_EXPR, arg_type, lhs, rhs));
+	cmp = f.force_val (
+	  fold_build2 (this->m_code, cmp_type, cmp, build_zero_cst (arg_type)));
+      }
+    else
+      cmp = f.force_val (fold_build2 (this->m_code, cmp_type, lhs, rhs));
+
+    if (VECTOR_TYPE_P (ret_type))
+      return gimple_build_assign (f.lhs (), build_cast (ret_type, cmp));
+    else
+      return gimple_build_assign (f.lhs (), COND_EXPR, cmp,
+				  build_minus_one_cst (ret_type),
+				  build_zero_cst (ret_type));
+  }
+};
+
+using gimple_compare = gimple_compare_base<compare_kind::normal>;
+using gimple_compare_abs = gimple_compare_base<compare_kind::abs>;
+using gimple_compare_zero = gimple_compare_base<compare_kind::zero>;
+using gimple_tst = gimple_compare_base<compare_kind::tst>;
+
+/* How a widening multiply combines the product with an accumulator.  */
+enum accumulation
+{
+  NO_ACCUM,
+  PLUS_ACCUM,
+  MINUS_ACCUM
+};
+
+/* Widening multiply with optional accumulator.
+   HIGH_P: selects the high forms, usually spelled as `<name>_high`, eg.
+	   vmlsl_high.
+   KIND: selects how the second multiplicand is given: as a vector, as a scalar
+	 to duplicate (the _n forms) or as a lane of a vector (the _lane and
+	 _laneq forms).
+   SAT_P: selects the saturating doubling variants (VQDMULL and friends), whose
+	  result cannot be expressed as a plain multiplication.  */
+template <bool high_p, arith_kind kind = arith_kind::normal, bool sat_p = false>
+class gimple_widen_mult : public gimple_function_base
+{
+  struct high_form
+  {
+    const char *name;
+    const function_base *const *base;
+    const function_shape *const *shape;
+  };
+
+  accumulation m_accum;
+
+  /* Used to redirect the low forms to the high forms.  */
+  high_form m_high;
+
+  /* The first multiplicand is operand 0 for VMULL and 1 otherwise.  */
+  int first_mult_arg () const { return m_accum != NO_ACCUM; }
+
+  /* Return the VECTOR_CST corresponding to VAL if it is one or if it is an
+     SSA_NAME which defines one.  */
+  tree vector_constant_value (tree val) const
+  {
+    if (TREE_CODE (val) == SSA_NAME)
+      {
+	gimple *def = SSA_NAME_DEF_STMT (val);
+	if (gimple_assign_single_p (def))
+	  val = gimple_assign_rhs1 (def);
+      }
+
+    return TREE_CODE (val) == VECTOR_CST ? val : NULL_TREE;
+  }
+
+  /* Return true if VAL can be profitably passed to the high form.  */
+  bool widenable_for_high_form_p (tree val) const
+  {
+    return aarch64_v128_highpart_src_reg (val) != NULL_TREE
+	   || vector_constant_value (val) != NULL_TREE
+	   || TREE_CODE (val) == INTEGER_CST
+	   || (VECTOR_TYPE_P (TREE_TYPE (val)) && ssa_uniform_vector_p (val) != NULL_TREE);
+  }
+
+  /* Build and return the 128-bit vector that the high form should be given in
+     place of VAL when widenable_for_high_form_p holds true.  */
+  tree build_high_form_operand (gimple_folder &f, tree val) const
+  {
+    tree narrow_type = TREE_TYPE (val);
+    tree elem_type
+      = VECTOR_TYPE_P (narrow_type) ? TREE_TYPE (narrow_type) : narrow_type;
+    gcc_assert (known_eq (GET_MODE_BITSIZE (TYPE_MODE (narrow_type)), 64));
+    tree wide_type = build_128bit_vector_type (elem_type);
+
+    /* BIT_FIELD_REF of upper half.  Handle vreinterprets by view-converting to
+       the actual type we want.  */
+    if (tree obj = aarch64_v128_highpart_src_reg (val))
+      return types_compatible_p (TREE_TYPE (obj), wide_type)
+	       ? obj
+	       : f.force_val (build1 (VIEW_CONVERT_EXPR, wide_type, obj));
+
+    /* Constant vector.  */
+    if (tree cst = vector_constant_value (val))
+      return aarch64_build_vector_cst (cst, wide_type);
+
+    /* Constant scalar.  */
+    if (TREE_CODE (val) == INTEGER_CST)
+      return build_vec_dup (wide_type, val);
+
+    /* Splat.  */
+    if (tree elt = ssa_uniform_vector_p (val))
+      return f.force_val (build_vec_dup (wide_type, elt));
+
+    gcc_unreachable ();
+  }
+
+  /* Redirect the call in F to its high form if possible, otherwise return
+     NULL.  */
+  gimple *redirect_to_high_form (gimple_folder &f, unsigned int first,
+				 const high_form &high) const
+  {
+    if (!high.name)
+      return NULL;
+
+    tree orig1 = gimple_call_arg (f.call, first);
+
+    /* The by-element and by-scalar forms take their second operand from a
+       register that the instruction reads directly, so only the first
+       multiplicand has to be the upper half of a vector.  */
+    if (kind != arith_kind::normal)
+      {
+	if (!aarch64_v128_highpart_src_reg (orig1))
+	  return NULL;
+
+	function_instance instance (high.name, *high.base, *high.shape,
+				    f.mode_suffix_id, f.type_suffix_ids,
+				    GROUP_none, PRED_none, FPM_unused);
+	gcall *call = f.redirect_call (instance);
+	if (!call)
+	  return NULL;
+
+	gimple_call_set_arg (call, first, build_high_form_operand (f, orig1));
+	return call;
+      }
+
+    tree orig2 = gimple_call_arg (f.call, first + 1);
+
+    if (!widenable_for_high_form_p (orig1) || !widenable_for_high_form_p (orig2)
+	|| (!aarch64_v128_highpart_src_reg (orig1)
+	    && !aarch64_v128_highpart_src_reg (orig2)))
+      return NULL;
+
+    function_instance instance (high.name, *high.base, *high.shape,
+				f.mode_suffix_id, f.type_suffix_ids, GROUP_none,
+				PRED_none, FPM_unused);
+    gcall *call = f.redirect_call (instance);
+    if (!call)
+      return NULL;
+
+    gimple_call_set_arg (call, first, build_high_form_operand (f, orig1));
+    gimple_call_set_arg (call, first + 1, build_high_form_operand (f, orig2));
+    return call;
+  }
+
+public:
+  constexpr gimple_widen_mult (accumulation accum = NO_ACCUM,
+			       high_form high = {})
+    : m_accum (accum), m_high (high) {}
+
+  gimple *fold (gimple_folder &f) const override
+  {
+    /* Folding is deferred until the function is in SSA form as
+       SSA_NAME_DEF_STMT is not able to look through user-defined constant decls
+       until then.  */
+    if ((cfun->curr_properties & PROP_ssa) == 0)
+      return nullptr;
+
+    int first = first_mult_arg ();
+
+    if (f.type_suffix (0).tclass == TYPE_poly)
+      {
+	high_form high = {"vmull_high_p8", &functions::vmull_high, &shapes::vmull_high_b_poly_shape};
+	if (f.type_suffix (0).neon128_type == Poly8x16_t)
+	  if (gimple *high_call = redirect_to_high_form (f, first, high))
+	    return high_call;
+
+	high = {"vmull_high_p64", &functions::vmull_high, &shapes::vmull_high_d_poly_shape};
+	if (f.type_suffix (0).neon128_type == Poly64x2_t)
+	  if (gimple *high_call = redirect_to_high_form (f, first, high))
+	    return high_call;
+
+	return nullptr;
+      }
+
+    /* First try to optimize to the high form if both operands are extracts of
+       upper halves of vectors.  */
+    if (gimple *high_call = redirect_to_high_form (f, first, m_high))
+      return high_call;
+
+    /* The by-element and by-scalar forms stop here.  Rewriting them as a
+       multiplication by a duplicated value would lose the lane encoding (so
+       that the instruction needs a separate DUP) and for the high forms it
+       would lose the widening multiply completely.  Likewise for the saturating
+       forms.  */
+    if (kind != arith_kind::normal || sat_p)
+      return NULL;
+
+    /* Folding is not profitable if only one operand is widenable or if the
+       resulting element size is >= 64 bits (which leads to scalarization). Punt
+       on those cases.  */
+    if (TYPE_PRECISION (TREE_TYPE (f.ret_type)) >= 64
+	|| widenable_for_high_form_p (gimple_call_arg (f.call, first))
+	|| widenable_for_high_form_p (gimple_call_arg (f.call, first + 1)))
+      return NULL;
+
+    /* Otherwise translate to GIMPLE as `(WIDE_TYPE) A * (WIDE_TYPE) B`.  */
+    tree wide_type = f.ret_type;
+    tree a = gimple_call_arg (f.call, first);
+    tree b = gimple_call_arg (f.call, first + 1);
+    gcc_assert (TYPE_PRECISION (TREE_TYPE (wide_type))
+		== TYPE_PRECISION (TREE_TYPE (TREE_TYPE (a))) * 2);
+    if (high_p)
+      {
+	a = f.force_val (build_vec_extract_half (a, true));
+	b = f.force_val (build_vec_extract_half (b, true));
+      }
+    a = f.force_val (build_convert (wide_type, a));
+    b = f.force_val (build_convert (wide_type, b));
+    tree product = fold_build2 (MULT_EXPR, wide_type, a, b);
+
+    /* Non-accumulating intrinsic.  */
+    if (m_accum == NO_ACCUM)
+      return gimple_build_assign (f.lhs (), product);
+
+    /* Accumulating intrinsic.  */
+    tree_code accum_code = m_accum == PLUS_ACCUM ? PLUS_EXPR : MINUS_EXPR;
+    tree accumulator = gimple_call_arg (f.call, 0);
+    product = f.force_val (product);
+
+    /* Accumulate in an unsigned mode to match wrapping semantics.  */
+    tree uwide_type = wide_type;
+    if (!TYPE_UNSIGNED (TREE_TYPE (wide_type)))
+      {
+	uwide_type = unsigned_type_for (wide_type);
+	accumulator = f.force_val (build_cast (uwide_type, accumulator));
+	product = f.force_val (build_cast (uwide_type, product));
+      }
+
+    return gimple_build_assign (
+      f.lhs (),
+      build_cast (wide_type, f.force_val (fold_build2 (accum_code, uwide_type,
+						       accumulator, product))));
+  }
+
+  insn_code vector_form_icode (function_expander &e, machine_mode mode,
+			       rtx_code ext) const
+  {
+    switch (m_accum)
+      {
+      case NO_ACCUM:
+	return high_p
+		 ? e.direct_optab_handler_for_sign (vec_widen_smult_hi_optab,
+						    vec_widen_umult_hi_optab,
+						    0, mode)
+		 : code_for_aarch64_intrinsic_vec_mult_lo (ext, mode);
+      case PLUS_ACCUM:
+	return high_p ? code_for_aarch64_mlal_hi (ext, mode)
+		      : code_for_aarch64_mlal (ext, mode);
+      case MINUS_ACCUM:
+	return high_p ? code_for_aarch64_mlsl_hi (ext, mode)
+		      : code_for_aarch64_mlsl (ext, mode);
+      }
+    gcc_unreachable ();
+  }
+
+  insn_code scalar_form_icode (machine_mode mode, rtx_code ext) const
+  {
+    switch (m_accum)
+      {
+      case NO_ACCUM:
+	return high_p ? code_for_aarch64_mull_hi_n (ext, mode)
+		      : code_for_aarch64_mull_n (ext, mode);
+      case PLUS_ACCUM:
+	return high_p ? code_for_aarch64_mlal_hi_n (ext, mode)
+		      : code_for_aarch64_mlal_n (ext, mode);
+      case MINUS_ACCUM:
+	return high_p ? code_for_aarch64_mlsl_hi_n (ext, mode)
+		      : code_for_aarch64_mlsl_n (ext, mode);
+      }
+    gcc_unreachable ();
+  }
+
+  insn_code lane_form_icode (machine_mode mode, machine_mode lane_mode,
+			     rtx_code ext) const
+  {
+    bool laneq_p = known_eq (GET_MODE_BITSIZE (lane_mode), 128);
+    switch (m_accum)
+      {
+      case NO_ACCUM:
+	if (!high_p)
+	  return code_for_aarch64_vec_mult_lane (ext, lane_mode);
+	return laneq_p ? code_for_aarch64_mull_hi_laneq (ext, mode)
+		       : code_for_aarch64_mull_hi_lane (ext, mode);
+      case PLUS_ACCUM:
+	if (!high_p)
+	  return code_for_aarch64_vec_mlal_lane (ext, lane_mode);
+	return laneq_p ? code_for_aarch64_mlal_hi_laneq (ext, mode)
+		       : code_for_aarch64_mlal_hi_lane (ext, mode);
+      case MINUS_ACCUM:
+	if (!high_p)
+	  return code_for_aarch64_vec_mlsl_lane (ext, lane_mode);
+	return laneq_p ? code_for_aarch64_mlsl_hi_laneq (ext, mode)
+		       : code_for_aarch64_mlsl_hi_lane (ext, mode);
+      }
+    gcc_unreachable ();
+  }
+
+  insn_code sat_icode (machine_mode mode, machine_mode lane_mode) const
+  {
+    bool laneq_p = known_eq (GET_MODE_BITSIZE (lane_mode), 128);
+    switch (m_accum)
+      {
+      case NO_ACCUM:
+	switch (kind)
+	  {
+	  case arith_kind::normal:
+	    return high_p ? code_for_aarch64_sqdmull2 (mode)
+			  : code_for_aarch64_sqdmull (mode);
+	  case arith_kind::dup:
+	    return high_p ? code_for_aarch64_sqdmull2_n (mode)
+			  : code_for_aarch64_sqdmull_n (mode);
+	  case arith_kind::lane:
+	    if (high_p)
+	      return laneq_p ? code_for_aarch64_sqdmull2_laneq (mode)
+			     : code_for_aarch64_sqdmull2_lane (mode);
+	    return laneq_p ? code_for_aarch64_sqdmull_laneq (mode)
+			   : code_for_aarch64_sqdmull_lane (mode);
+	  }
+	break;
+      case PLUS_ACCUM:
+	switch (kind)
+	  {
+	  case arith_kind::normal:
+	    return high_p ? code_for_aarch64_sqdmll2 (SS_PLUS, mode)
+			  : code_for_aarch64_sqdmlal (mode);
+	  case arith_kind::dup:
+	    return high_p ? code_for_aarch64_sqdmll2_n (SS_PLUS, mode)
+			  : code_for_aarch64_sqdmlal_n (mode);
+	  case arith_kind::lane:
+	    if (high_p)
+	      return laneq_p ? code_for_aarch64_sqdmll2_laneq (SS_PLUS, mode)
+			     : code_for_aarch64_sqdmll2_lane (SS_PLUS, mode);
+	    return laneq_p ? code_for_aarch64_sqdmlal_laneq (mode)
+			   : code_for_aarch64_sqdmlal_lane (mode);
+	  }
+	break;
+      case MINUS_ACCUM:
+	switch (kind)
+	  {
+	  case arith_kind::normal:
+	    return high_p ? code_for_aarch64_sqdmll2 (SS_MINUS, mode)
+			  : code_for_aarch64_sqdmlsl (mode);
+	  case arith_kind::dup:
+	    return high_p ? code_for_aarch64_sqdmll2_n (SS_MINUS, mode)
+			  : code_for_aarch64_sqdmlsl_n (mode);
+	  case arith_kind::lane:
+	    if (high_p)
+	      return laneq_p ? code_for_aarch64_sqdmll2_laneq (SS_MINUS, mode)
+			     : code_for_aarch64_sqdmll2_lane (SS_MINUS, mode);
+	    return laneq_p ? code_for_aarch64_sqdmlsl_laneq (mode)
+			   : code_for_aarch64_sqdmlsl_lane (mode);
+	  }
+	break;
+      }
+    gcc_unreachable ();
+  }
+
+  rtx expand (function_expander &e) const override
+  {
+    auto first = first_mult_arg ();
+    auto mode = e.arg_mode (first);
+    auto ext = e.type_suffix (0).unsigned_p ? ZERO_EXTEND : SIGN_EXTEND;
+
+    if (e.type_suffix (0).tclass == TYPE_poly)
+      {
+	auto mode = (TYPE_MODE (TREE_TYPE (CALL_EXPR_ARG (e.call_expr, 0))));
+	return e.use_exact_insn (high_p ? code_for_aarch64_pmull_hi (mode)
+					: code_for_aarch64_pmull (mode));
+      }
+
+    if (sat_p)
+      {
+	auto lane_mode = kind == arith_kind::lane
+			   ? e.arg_mode (first + 1)
+			   : mode;
+	return e.use_exact_insn (sat_icode (mode, lane_mode));
+      }
+
+    switch (kind)
+      {
+      case arith_kind::normal:
+	return e.use_exact_insn (vector_form_icode (e, mode, ext));
+      case arith_kind::dup:
+	return e.use_exact_insn (scalar_form_icode (mode, ext));
+      case arith_kind::lane:
+	return e.use_exact_insn (
+	  lane_form_icode (mode, e.arg_mode (first + 1), ext));
+      }
+    gcc_unreachable ();
+  }
+};
+
+using gimple_widen_mult_n = gimple_widen_mult<false, arith_kind::dup>;
+using gimple_widen_mult_high_n = gimple_widen_mult<true, arith_kind::dup>;
+using gimple_widen_mult_lane = gimple_widen_mult<false, arith_kind::lane>;
+using gimple_widen_mult_high_lane = gimple_widen_mult<true, arith_kind::lane>;
+
+using gimple_sat_widen_mult = gimple_widen_mult<false, arith_kind::normal, true>;
+using gimple_sat_widen_mult_n = gimple_widen_mult<false, arith_kind::dup, true>;
+using gimple_sat_widen_mult_lane = gimple_widen_mult<false, arith_kind::lane, true>;
+using gimple_sat_widen_mult_high = gimple_widen_mult<true, arith_kind::normal, true>;
+using gimple_sat_widen_mult_high_n = gimple_widen_mult<true, arith_kind::dup, true>;
+using gimple_sat_widen_mult_high_lane = gimple_widen_mult<true, arith_kind::lane, true>;
+
+/* Saturating doubling multiply returning the high half of the product.  Neither
+   the doubling, the rounding nor the saturation can be expressed in GIMPLE, so
+   these only expand.  */
+template <int unspec, arith_kind kind = arith_kind::normal>
+class gimple_sat_mulh : public gimple_insn_based_function
+{
+  /* The VQDMULH forms multiply their two arguments, while the SQRDMLH_AS
+     forms add the product to an accumulator passed as the first argument.  */
+  static const bool accum_p = (unspec == UNSPEC_SQRDMLAH
+			       || unspec == UNSPEC_SQRDMLSH);
+
+  /* The index of the first multiplicand.  */
+  static const int first = accum_p ? 1 : 0;
+
+  insn_code code_for (function_expander &e, machine_mode mode) const override
+  {
+    if (kind != arith_kind::lane)
+      {
+	if (accum_p)
+	  return code_for_aarch64_sqrdmlh (unspec, mode);
+	if (kind == arith_kind::dup)
+	  return code_for_aarch64_sqdmulh_n (unspec, mode);
+	return code_for_aarch64_sqdmulh (unspec, mode);
+      }
+
+    /* The _lane and _laneq forms differ only in the width of the vector that
+       holds the lane.  */
+    bool laneq_p = known_eq (GET_MODE_BITSIZE (e.arg_mode (first + 1)), 128);
+    if (accum_p)
+      return laneq_p ? code_for_aarch64_sqrdmlh_laneq (unspec, mode)
+		     : code_for_aarch64_sqrdmlh_lane (unspec, mode);
+    return laneq_p ? code_for_aarch64_sqdmulh_laneq (unspec, mode)
+		   : code_for_aarch64_sqdmulh_lane (unspec, mode);
+  }
+
+public:
+  constexpr gimple_sat_mulh () : gimple_insn_based_function (first) {}
+};
+
+using gimple_sqdmulh = gimple_sat_mulh<UNSPEC_SQDMULH>;
+using gimple_sqrdmulh = gimple_sat_mulh<UNSPEC_SQRDMULH>;
+using gimple_sqrdmlah = gimple_sat_mulh<UNSPEC_SQRDMLAH>;
+using gimple_sqrdmlsh = gimple_sat_mulh<UNSPEC_SQRDMLSH>;
+
+using gimple_sqdmulh_n = gimple_sat_mulh<UNSPEC_SQDMULH, arith_kind::dup>;
+using gimple_sqrdmulh_n = gimple_sat_mulh<UNSPEC_SQRDMULH, arith_kind::dup>;
+
+using gimple_sqdmulh_lane = gimple_sat_mulh<UNSPEC_SQDMULH, arith_kind::lane>;
+using gimple_sqrdmulh_lane = gimple_sat_mulh<UNSPEC_SQRDMULH, arith_kind::lane>;
+using gimple_sqrdmlah_lane = gimple_sat_mulh<UNSPEC_SQRDMLAH, arith_kind::lane>;
+using gimple_sqrdmlsh_lane = gimple_sat_mulh<UNSPEC_SQRDMLSH, arith_kind::lane>;
 
 // Reinterpret
 NEON_FUNCTION (vreinterpret, vreinterpretq, gimple_reinterpret,)
@@ -1811,6 +3461,15 @@ NEON_FUNCTION (vdup_n,		gimple_dup,)
 NEON_FUNCTION (vdupq_n,		gimple_dup,)
 NEON_FUNCTION (vmov_n,		gimple_dup,)
 NEON_FUNCTION (vmovq_n,		gimple_dup,)
+
+// Widening and narrowing integer conversions
+NEON_FUNCTION (vmovl,		gimple_widen<false>,)
+NEON_FUNCTION (vmovl_high,	gimple_widen<true>,)
+NEON_FUNCTION (vmovn,		gimple_narrow<false>,)
+NEON_FUNCTION (vmovn_high,	gimple_narrow<true>,)
+NEON_FUNCTION (vqmovn,  vqmovnh,  vqmovns,  vqmovnd,
+	       vqmovun, vqmovunh, vqmovuns, vqmovund, gimple_narrow_saturate<false>,)
+NEON_FUNCTION (vqmovn_high, vqmovun_high, gimple_narrow_saturate<true>,)
 
 // Lane get/set
 NEON_FUNCTION (vget_lane, vgetq_lane,   gimple_get_lane,)
@@ -1831,7 +3490,7 @@ NEON_FUNCTION (vabs, vabsq,	   vabsd, gimple_abs,)
 NEON_FUNCTION (vabd, vabdq, vabds, vabdd, gimple_abs_diff<false>,)
 NEON_FUNCTION (vaba, vabaq,		  gimple_abs_diff<true>,)
 
-NEON_FUNCTION (vmul, vmulq,		gimple_arith, (MULT_EXPR))
+NEON_FUNCTION (vmul, vmulq,		gimple_mult,)
 NEON_FUNCTION (vmul_n, vmulq_n,		gimple_arith_dup, (MULT_EXPR))
 NEON_FUNCTION (vmul_lane, vmul_laneq,
 	       vmulq_lane, vmulq_laneq,
@@ -1871,7 +3530,37 @@ NEON_FUNCTION (vfmsh_lane, vfmsh_laneq,
 
 // Saturating arithmetic
 NEON_FUNCTION (vqaddb, vqaddh, vqadds, vqaddd, vqadd, vqaddq, gimple_ifn, (IFN_SAT_ADD))
+NEON_FUNCTION (vuqaddb, vuqaddh, vuqadds, vuqaddd, vuqadd, vuqaddq,
+		gimple_unspec_based_function, (code_for_aarch64_qadd, UNSPEC_SUQADD, UNSPEC_USQADD))
+NEON_FUNCTION (vsqaddb, vsqaddh, vsqadds, vsqaddd, vsqadd, vsqaddq,
+		gimple_unspec_based_function, (code_for_aarch64_qadd, UNSPEC_SUQADD, UNSPEC_USQADD))
 NEON_FUNCTION (vqsubb, vqsubh, vqsubs, vqsubd, vqsub, vqsubq, gimple_ifn, (IFN_SAT_SUB))
+NEON_FUNCTION (vqabs, vqabsq, vqabsb, vqabsh, vqabss, vqabsd, gimple_saturating_abs,)
+NEON_FUNCTION (vqneg, vqnegq, vqnegb, vqnegh, vqnegs, vqnegd, gimple_saturating_neg,)
+
+// Widening arithmetic
+NEON_FUNCTION (vaddl,	   gimple_ifn, (IFN_VEC_WIDEN_PLUS))
+NEON_FUNCTION (vaddl_high, gimple_ifn, (IFN_VEC_WIDEN_PLUS_HI))
+NEON_FUNCTION (vsubl,	   gimple_ifn, (IFN_VEC_WIDEN_MINUS))
+NEON_FUNCTION (vsubl_high, gimple_ifn, (IFN_VEC_WIDEN_MINUS_HI))
+NEON_FUNCTION (vaddw,	   gimple_widening_arith<false>, (PLUS_EXPR))
+NEON_FUNCTION (vaddw_high, gimple_widening_arith<true>,  (PLUS_EXPR))
+NEON_FUNCTION (vsubw,	   gimple_widening_arith<false>, (MINUS_EXPR))
+NEON_FUNCTION (vsubw_high, gimple_widening_arith<true>,  (MINUS_EXPR))
+NEON_FUNCTION (vabdl,	   gimple_widening_abd<false>,)
+NEON_FUNCTION (vabdl_high, gimple_widening_abd<true>,)
+NEON_FUNCTION (vabal,	   gimple_widening_aba<false>,)
+NEON_FUNCTION (vabal_high, gimple_widening_aba<true>,)
+
+// Narrowing arithmetic
+NEON_FUNCTION (vaddhn,	     gimple_narrowing_arith<false>, (PLUS_EXPR))
+NEON_FUNCTION (vaddhn_high,  gimple_narrowing_arith<true>,  (PLUS_EXPR))
+NEON_FUNCTION (vsubhn,	     gimple_narrowing_arith<false>, (MINUS_EXPR))
+NEON_FUNCTION (vsubhn_high,  gimple_narrowing_arith<true>,  (MINUS_EXPR))
+NEON_FUNCTION (vraddhn,	     gimple_rounding_arith<false>,  (PLUS_EXPR))
+NEON_FUNCTION (vraddhn_high, gimple_rounding_arith<true>,   (PLUS_EXPR))
+NEON_FUNCTION (vrsubhn,	     gimple_rounding_arith<false>,  (MINUS_EXPR))
+NEON_FUNCTION (vrsubhn_high, gimple_rounding_arith<true>,   (MINUS_EXPR))
 
 // Max/min
 NEON_FUNCTION (vmax,   vmaxq,   gimple_minmax<false>,)
@@ -1881,6 +3570,7 @@ NEON_FUNCTION (vminnm, vminnmq, gimple_ifn,  (IFN_FMIN))
 
 // Reductions
 NEON_FUNCTION (vaddv,   vaddvq,   gimple_ifn, (IFN_REDUC_PLUS))
+NEON_FUNCTION (vaddlv,  vaddlvq,  gimple_widening_reduce,)
 NEON_FUNCTION (vmaxv,   vmaxvq,   gimple_reduce_minmax<false>,)
 NEON_FUNCTION (vminv,   vminvq,   gimple_reduce_minmax<true>,)
 NEON_FUNCTION (vmaxnmv, vmaxnmvq, gimple_ifn, (IFN_REDUC_FMAX))
@@ -1889,6 +3579,7 @@ NEON_FUNCTION (vminnmv, vminnmvq, gimple_ifn, (IFN_REDUC_FMIN))
 // Halving add
 NEON_FUNCTION (vhadd,  vhaddq,  gimple_ifn, (IFN_AVG_FLOOR))
 NEON_FUNCTION (vrhadd, vrhaddq, gimple_ifn, (IFN_AVG_CEIL))
+NEON_FUNCTION (vhsub,  vhsubq,  gimple_halving_sub,)
 
 // Square root
 NEON_FUNCTION (vsqrt, vsqrtq, gimple_ifn, (IFN_SQRT))
@@ -1901,6 +3592,64 @@ NEON_FUNCTION (vrndm, vrndmq,         gimple_ifn, (IFN_FLOOR))
 NEON_FUNCTION (vrndn, vrndnq, vrndns, gimple_ifn, (IFN_ROUNDEVEN))
 NEON_FUNCTION (vrndp, vrndpq,         gimple_ifn, (IFN_CEIL))
 NEON_FUNCTION (vrndx, vrndxq,         gimple_ifn, (IFN_RINT))
+
+// Dot product
+NEON_FUNCTION (vdot,   vdotq,   gimple_dot<>,)
+NEON_FUNCTION (vusdot, vusdotq, gimple_dot<>, (UNSPEC_USDOT))
+NEON_FUNCTION (vdot_lane,   vdot_laneq,   vdotq_lane,   vdotq_laneq,   gimple_dot<arith_kind::lane>,)
+NEON_FUNCTION (vusdot_lane, vusdot_laneq, vusdotq_lane, vusdotq_laneq, gimple_dot<arith_kind::lane>, (UNSPEC_USDOT))
+NEON_FUNCTION (vsudot_lane, vsudot_laneq, vsudotq_lane, vsudotq_laneq, gimple_dot<arith_kind::lane>, (UNSPEC_SUDOT))
+
+// Multiply extended
+NEON_FUNCTION (vmulx, vmulxq, vmulxs, vmulxd, gimple_fmulx<arith_kind::normal>,)
+NEON_FUNCTION (vmulx_lane,  vmulx_laneq,  vmulxq_lane, vmulxq_laneq,
+	       vmulxs_lane, vmulxs_laneq, vmulxd_lane, vmulxd_laneq,
+	       vmulxh_lane, vmulxh_laneq, gimple_fmulx<arith_kind::lane>,)
+NEON_FUNCTION (vmulx_n, vmulxq_n, gimple_fmulx<arith_kind::dup>,)
+
+// Rounding to an integer that is representable in 32 or 64 bits
+NEON_FUNCTION (vrnd32z, vrnd32zq, gimple_unspec_based_function,
+	       (code_for_aarch64, UNSPEC_FRINT32Z, UNSPEC_FRINT32Z))
+NEON_FUNCTION (vrnd32x, vrnd32xq, gimple_unspec_based_function,
+	       (code_for_aarch64, UNSPEC_FRINT32X, UNSPEC_FRINT32X))
+NEON_FUNCTION (vrnd64z, vrnd64zq, gimple_unspec_based_function,
+	       (code_for_aarch64, UNSPEC_FRINT64Z, UNSPEC_FRINT64Z))
+NEON_FUNCTION (vrnd64x, vrnd64xq, gimple_unspec_based_function,
+	       (code_for_aarch64, UNSPEC_FRINT64X, UNSPEC_FRINT64X))
+
+// Complex number arithmetic
+NEON_FUNCTION (vcadd_rot90, vcaddq_rot90, gimple_unspec_based_function,
+	       (code_for_aarch64_fcadd, UNSPEC_FCADD90, UNSPEC_FCADD90))
+NEON_FUNCTION (vcadd_rot270, vcaddq_rot270, gimple_unspec_based_function,
+	       (code_for_aarch64_fcadd, UNSPEC_FCADD270, UNSPEC_FCADD270))
+
+
+NEON_FUNCTION (vcmla,       vcmlaq, gimple_fcmla<>, (UNSPEC_FCMLA))
+NEON_FUNCTION (vcmla_lane,  vcmla_laneq,
+	       vcmlaq_lane, vcmlaq_laneq,
+	       gimple_fcmla<arith_kind::lane>, (UNSPEC_FCMLA))
+
+NEON_FUNCTION (vcmla_rot90,       vcmlaq_rot90, gimple_fcmla<>, (UNSPEC_FCMLA90))
+NEON_FUNCTION (vcmla_rot90_lane,  vcmla_rot90_laneq,
+	       vcmlaq_rot90_lane, vcmlaq_rot90_laneq,
+	       gimple_fcmla<arith_kind::lane>, (UNSPEC_FCMLA90))
+
+NEON_FUNCTION (vcmla_rot180,       vcmlaq_rot180, gimple_fcmla<>, (UNSPEC_FCMLA180))
+NEON_FUNCTION (vcmla_rot180_lane,  vcmla_rot180_laneq,
+	       vcmlaq_rot180_lane, vcmlaq_rot180_laneq,
+	       gimple_fcmla<arith_kind::lane>, (UNSPEC_FCMLA180))
+
+NEON_FUNCTION (vcmla_rot270,       vcmlaq_rot270, gimple_fcmla<>, (UNSPEC_FCMLA270))
+NEON_FUNCTION (vcmla_rot270_lane,  vcmla_rot270_laneq,
+	       vcmlaq_rot270_lane, vcmlaq_rot270_laneq,
+	       gimple_fcmla<arith_kind::lane>, (UNSPEC_FCMLA270))
+
+// Reciprocal and reciprocal square root estimate
+NEON_FUNCTION (vrecpe, vrecpeq, vrecpes, vrecped, gimple_code_for_mode_function, (code_for_recpe))
+NEON_FUNCTION (vrecps, vrecpsq, vrecpss, vrecpsd, gimple_code_for_mode_function, (code_for_aarch64_frecps))
+NEON_FUNCTION (vrecpxs, vrecpxd, gimple_code_for_mode_function, (code_for_aarch64_frecpx))
+NEON_FUNCTION (vrsqrte, vrsqrteq, vrsqrtes, vrsqrted, gimple_code_for_mode_function, (code_for_rsqrte))
+NEON_FUNCTION (vrsqrts, vrsqrtsq, vrsqrtss, vrsqrtsd, gimple_code_for_mode_function, (code_for_aarch64_rsqrts))
 
 // Shifts by an immediate
 NEON_FUNCTION (vshl_n, vshlq_n, vshld_n, gimple_shift_imm, (LSHIFT_EXPR))
@@ -1953,6 +3702,34 @@ NEON_FUNCTION (vqrshrun_high_n, gimple_code_for_mode_function, (code_for_aarch64
 NEON_FUNCTION (vshll_n,      gimple_unspec_based_function, (code_for_aarch64_shll_n, UNSPEC_SSHLL, UNSPEC_USHLL))
 NEON_FUNCTION (vshll_high_n, gimple_unspec_based_function, (code_for_aarch64_shll2_n, UNSPEC_SSHLL, UNSPEC_USHLL))
 
+// Widening multiply and multiply-accumulate
+#define NEON_HIGH_FORM(NAME, SHAPE_PREFIX)                                     \
+  { #NAME, &functions::NAME, &shapes::NAME##_##SHAPE_PREFIX##_shape }
+
+NEON_FUNCTION (vmull,            gimple_widen_mult<false>, (NO_ACCUM, NEON_HIGH_FORM (vmull_high, bhs_integer)))
+NEON_FUNCTION (vmull_n,          gimple_widen_mult_n, (NO_ACCUM, NEON_HIGH_FORM (vmull_high_n, hs_integer)))
+NEON_FUNCTION (vmull_lane,       gimple_widen_mult_lane, (NO_ACCUM, NEON_HIGH_FORM (vmull_high_lane, hs_integer)))
+NEON_FUNCTION (vmull_laneq,      gimple_widen_mult_lane, (NO_ACCUM, NEON_HIGH_FORM (vmull_high_laneq, hs_integer)))
+NEON_FUNCTION (vmull_high,       gimple_widen_mult<true>,)
+NEON_FUNCTION (vmull_high_n,     gimple_widen_mult_high_n, (NO_ACCUM))
+NEON_FUNCTION (vmull_high_lane, vmull_high_laneq, gimple_widen_mult_high_lane, (NO_ACCUM))
+
+NEON_FUNCTION (vmlal,            gimple_widen_mult<false>, (PLUS_ACCUM, NEON_HIGH_FORM (vmlal_high, bhs_integer)))
+NEON_FUNCTION (vmlal_n,          gimple_widen_mult_n, (PLUS_ACCUM, NEON_HIGH_FORM (vmlal_high_n, hs_integer)))
+NEON_FUNCTION (vmlal_lane,       gimple_widen_mult_lane, (PLUS_ACCUM, NEON_HIGH_FORM (vmlal_high_lane, hs_integer)))
+NEON_FUNCTION (vmlal_laneq,      gimple_widen_mult_lane, (PLUS_ACCUM, NEON_HIGH_FORM (vmlal_high_laneq, hs_integer)))
+NEON_FUNCTION (vmlal_high,       gimple_widen_mult<true>, (PLUS_ACCUM))
+NEON_FUNCTION (vmlal_high_n,     gimple_widen_mult_high_n, (PLUS_ACCUM))
+NEON_FUNCTION (vmlal_high_lane, vmlal_high_laneq, gimple_widen_mult_high_lane, (PLUS_ACCUM))
+
+NEON_FUNCTION (vmlsl,            gimple_widen_mult<false>, (MINUS_ACCUM, NEON_HIGH_FORM (vmlsl_high, bhs_integer)))
+NEON_FUNCTION (vmlsl_n,          gimple_widen_mult_n, (MINUS_ACCUM, NEON_HIGH_FORM (vmlsl_high_n, hs_integer)))
+NEON_FUNCTION (vmlsl_lane,       gimple_widen_mult_lane, (MINUS_ACCUM, NEON_HIGH_FORM (vmlsl_high_lane, hs_integer)))
+NEON_FUNCTION (vmlsl_laneq,      gimple_widen_mult_lane, (MINUS_ACCUM, NEON_HIGH_FORM (vmlsl_high_laneq, hs_integer)))
+NEON_FUNCTION (vmlsl_high,       gimple_widen_mult<true>, (MINUS_ACCUM))
+NEON_FUNCTION (vmlsl_high_n,     gimple_widen_mult_high_n, (MINUS_ACCUM))
+NEON_FUNCTION (vmlsl_high_lane, vmlsl_high_laneq, gimple_widen_mult_high_lane, (MINUS_ACCUM))
+
 // Bitwise operations
 NEON_FUNCTION (vand,  vandq,  gimple_expr,    (BIT_AND_EXPR))
 NEON_FUNCTION (vbic,  vbicq,  gimple_not_rhs, (BIT_AND_EXPR))
@@ -1973,6 +3750,23 @@ NEON_FUNCTION (vxarq,  gimple_xar,)
 NEON_FUNCTION (vcls, vclsq, gimple_ifn, (IFN_CLRSB))
 NEON_FUNCTION (vclz, vclzq, gimple_ifn, (IFN_CLZ))
 NEON_FUNCTION (vcnt, vcntq, gimple_ifn, (IFN_POPCOUNT))
+
+// Comparisons
+NEON_FUNCTION (vcalt, vcaltq, vcalts, vcaltd, gimple_compare_abs,  (LT_EXPR)) // abs (a) <  abs (b)
+NEON_FUNCTION (vcale, vcaleq, vcales, vcaled, gimple_compare_abs,  (LE_EXPR)) // abs (a) <= abs (b)
+NEON_FUNCTION (vcagt, vcagtq, vcagts, vcagtd, gimple_compare_abs,  (GT_EXPR)) // abs (a) >  abs (b)
+NEON_FUNCTION (vcage, vcageq, vcages, vcaged, gimple_compare_abs,  (GE_EXPR)) // abs (a) >= abs (b)
+NEON_FUNCTION (vceq,  vceqq,  vceqs,  vceqd,  gimple_compare,      (EQ_EXPR)) // a == b
+NEON_FUNCTION (vclt,  vcltq,  vclts,  vcltd,  gimple_compare,      (LT_EXPR)) // a <  b
+NEON_FUNCTION (vcle,  vcleq,  vcles,  vcled,  gimple_compare,      (LE_EXPR)) // a <= b
+NEON_FUNCTION (vcgt,  vcgtq,  vcgts,  vcgtd,  gimple_compare,      (GT_EXPR)) // a >  b
+NEON_FUNCTION (vcge,  vcgeq,  vcges,  vcged,  gimple_compare,      (GE_EXPR)) // a >= b
+NEON_FUNCTION (vceqz, vceqzq, vceqzs, vceqzd, gimple_compare_zero, (EQ_EXPR)) // a == 0
+NEON_FUNCTION (vcltz, vcltzq, vcltzs, vcltzd, gimple_compare_zero, (LT_EXPR)) // a <  0
+NEON_FUNCTION (vclez, vclezq, vclezs, vclezd, gimple_compare_zero, (LE_EXPR)) // a <= 0
+NEON_FUNCTION (vcgtz, vcgtzq, vcgtzs, vcgtzd, gimple_compare_zero, (GT_EXPR)) // a >  0
+NEON_FUNCTION (vcgez, vcgezq, vcgezs, vcgezd, gimple_compare_zero, (GE_EXPR)) // a >= 0
+NEON_FUNCTION (vtst,  vtstq,	      vtstd,  gimple_tst,	   (NE_EXPR)) // (a & b) != 0
 
 // Permutations
 // Extract
@@ -2078,5 +3872,83 @@ NEON_FUNCTION (vsm4eq,    gimple_exact_insn<CODE_FOR_aarch64_sm4eqv4si>,)
 NEON_FUNCTION (vsm4ekeyq, gimple_exact_insn<CODE_FOR_aarch64_sm4ekeyqv4si>,)
 
 // FP16 matrix-multiply accumulate
-NEON_FUNCTION (vmmlaq,  vmmlaq_impl,)
+NEON_FUNCTION (vmmlaq,   vmmlaq_impl<>,)
+NEON_FUNCTION (vusmmlaq, vmmlaq_impl<UNSPEC_USMATMUL>,)
+
+// Conversions
+NEON_FUNCTION (vcvt, vcvtq, gimple_cvt, (neon_cvt_kind::cvt))
+NEON_FUNCTION (vcvta, vcvtaq, gimple_cvt, (neon_cvt_kind::cvta))
+NEON_FUNCTION (vcvtp, vcvtpq, gimple_cvt, (neon_cvt_kind::cvtp))
+NEON_FUNCTION (vcvtm, vcvtmq, gimple_cvt, (neon_cvt_kind::cvtm))
+NEON_FUNCTION (vcvtn, vcvtnq, gimple_cvt, (neon_cvt_kind::cvtn))
+NEON_FUNCTION (vcvtd, vcvts, gimple_cvt_scalar, (neon_cvt_kind::cvt_scalar))
+NEON_FUNCTION (vcvtad, vcvtas, gimple_cvt_scalar, (neon_cvt_kind::cvta_scalar))
+NEON_FUNCTION (vcvtpd, vcvtps, gimple_cvt_scalar, (neon_cvt_kind::cvtp_scalar))
+NEON_FUNCTION (vcvtmd, vcvtms, gimple_cvt_scalar, (neon_cvt_kind::cvtm_scalar))
+NEON_FUNCTION (vcvtnd, vcvtns, gimple_cvt_scalar, (neon_cvt_kind::cvtn_scalar))
+NEON_FUNCTION (vcvt_n, vcvtq_n, vcvtd_n, vcvts_n, gimple_cvt_n, (neon_cvt_kind::cvt_n))
+NEON_FUNCTION (vcvt_high, gimple_cvt, (neon_cvt_kind::cvt_high))
+NEON_FUNCTION (vcvtx, gimple_cvt, (neon_cvt_kind::cvtx))
+NEON_FUNCTION (vcvtx_high, gimple_cvt, (neon_cvt_kind::cvtx_high))
+NEON_FUNCTION (vcvtxd, gimple_cvt, (neon_cvt_kind::cvtx_scalar))
+NEON_FUNCTION (vcvtq_high, gimple_cvt, (neon_cvt_kind::cvtq_high))
+NEON_FUNCTION (vcvtq_low, gimple_cvt, (neon_cvt_kind::cvtq_low))
+
+// Saturating doubling multiply long and multiply-accumulate long
+NEON_FUNCTION (vqdmull,        gimple_sat_widen_mult,        (NO_ACCUM, NEON_HIGH_FORM (vqdmull_high, hs_signed)))
+NEON_FUNCTION (vqdmull_n,      gimple_sat_widen_mult_n,      (NO_ACCUM, NEON_HIGH_FORM (vqdmull_high_n, hs_signed)))
+NEON_FUNCTION (vqdmull_lane,   gimple_sat_widen_mult_lane,   (NO_ACCUM, NEON_HIGH_FORM (vqdmull_high_lane, hs_signed)))
+NEON_FUNCTION (vqdmull_laneq,  gimple_sat_widen_mult_lane,   (NO_ACCUM, NEON_HIGH_FORM (vqdmull_high_laneq, hs_signed)))
+NEON_FUNCTION (vqdmull_high,   gimple_sat_widen_mult_high,   (NO_ACCUM))
+NEON_FUNCTION (vqdmull_high_n, gimple_sat_widen_mult_high_n, (NO_ACCUM))
+NEON_FUNCTION (vqdmull_high_lane, vqdmull_high_laneq, gimple_sat_widen_mult_high_lane, (NO_ACCUM))
+
+NEON_FUNCTION (vqdmullh,      vqdmulls,       gimple_sat_widen_mult, (NO_ACCUM))
+NEON_FUNCTION (vqdmullh_lane, vqdmullh_laneq,
+	       vqdmulls_lane, vqdmulls_laneq, gimple_sat_widen_mult_lane, (NO_ACCUM))
+
+NEON_FUNCTION (vqdmlal,        gimple_sat_widen_mult,        (PLUS_ACCUM, NEON_HIGH_FORM (vqdmlal_high, hs_signed)))
+NEON_FUNCTION (vqdmlal_n,      gimple_sat_widen_mult_n,      (PLUS_ACCUM, NEON_HIGH_FORM (vqdmlal_high_n, hs_signed)))
+NEON_FUNCTION (vqdmlal_lane,   gimple_sat_widen_mult_lane,   (PLUS_ACCUM, NEON_HIGH_FORM (vqdmlal_high_lane, hs_signed)))
+NEON_FUNCTION (vqdmlal_laneq,  gimple_sat_widen_mult_lane,   (PLUS_ACCUM, NEON_HIGH_FORM (vqdmlal_high_laneq, hs_signed)))
+NEON_FUNCTION (vqdmlal_high,   gimple_sat_widen_mult_high,   (PLUS_ACCUM))
+NEON_FUNCTION (vqdmlal_high_n, gimple_sat_widen_mult_high_n, (PLUS_ACCUM))
+NEON_FUNCTION (vqdmlal_high_lane, vqdmlal_high_laneq, gimple_sat_widen_mult_high_lane, (PLUS_ACCUM))
+
+NEON_FUNCTION (vqdmlalh,      vqdmlals,       gimple_sat_widen_mult, (PLUS_ACCUM))
+NEON_FUNCTION (vqdmlalh_lane, vqdmlalh_laneq,
+	       vqdmlals_lane, vqdmlals_laneq, gimple_sat_widen_mult_lane, (PLUS_ACCUM))
+
+NEON_FUNCTION (vqdmlsl,        gimple_sat_widen_mult,        (MINUS_ACCUM, NEON_HIGH_FORM (vqdmlsl_high, hs_signed)))
+NEON_FUNCTION (vqdmlsl_n,      gimple_sat_widen_mult_n,      (MINUS_ACCUM, NEON_HIGH_FORM (vqdmlsl_high_n, hs_signed)))
+NEON_FUNCTION (vqdmlsl_lane,   gimple_sat_widen_mult_lane,   (MINUS_ACCUM, NEON_HIGH_FORM (vqdmlsl_high_lane, hs_signed)))
+NEON_FUNCTION (vqdmlsl_laneq,  gimple_sat_widen_mult_lane,   (MINUS_ACCUM, NEON_HIGH_FORM (vqdmlsl_high_laneq, hs_signed)))
+NEON_FUNCTION (vqdmlsl_high,   gimple_sat_widen_mult_high,   (MINUS_ACCUM))
+NEON_FUNCTION (vqdmlsl_high_n, gimple_sat_widen_mult_high_n, (MINUS_ACCUM))
+NEON_FUNCTION (vqdmlsl_high_lane, vqdmlsl_high_laneq, gimple_sat_widen_mult_high_lane, (MINUS_ACCUM))
+
+NEON_FUNCTION (vqdmlslh,      vqdmlsls,       gimple_sat_widen_mult, (MINUS_ACCUM))
+NEON_FUNCTION (vqdmlslh_lane, vqdmlslh_laneq,
+	       vqdmlsls_lane, vqdmlsls_laneq, gimple_sat_widen_mult_lane, (MINUS_ACCUM))
+
+#undef NEON_HIGH_FORM
+
+// Saturating doubling multiply returning the high half
+NEON_FUNCTION (vqdmulh, vqdmulhq, vqdmulhh, vqdmulhs, gimple_sqdmulh,)
+NEON_FUNCTION (vqdmulh_n, vqdmulhq_n, gimple_sqdmulh_n,)
+NEON_FUNCTION (vqdmulh_lane, vqdmulhq_lane, vqdmulh_laneq, vqdmulhq_laneq,
+	       vqdmulhh_lane, vqdmulhh_laneq, vqdmulhs_lane, vqdmulhs_laneq, gimple_sqdmulh_lane,)
+
+NEON_FUNCTION (vqrdmulh, vqrdmulhq, vqrdmulhh, vqrdmulhs, gimple_sqrdmulh,)
+NEON_FUNCTION (vqrdmulh_n, vqrdmulhq_n, gimple_sqrdmulh_n,)
+NEON_FUNCTION (vqrdmulh_lane, vqrdmulhq_lane, vqrdmulh_laneq, vqrdmulhq_laneq,
+	       vqrdmulhh_lane, vqrdmulhh_laneq, vqrdmulhs_lane, vqrdmulhs_laneq, gimple_sqrdmulh_lane,)
+
+NEON_FUNCTION (vqrdmlah, vqrdmlahq, vqrdmlahh, vqrdmlahs, gimple_sqrdmlah,)
+NEON_FUNCTION (vqrdmlah_lane, vqrdmlahq_lane, vqrdmlah_laneq, vqrdmlahq_laneq,
+	       vqrdmlahh_lane, vqrdmlahh_laneq, vqrdmlahs_lane, vqrdmlahs_laneq, gimple_sqrdmlah_lane,)
+
+NEON_FUNCTION (vqrdmlsh, vqrdmlshq, vqrdmlshh, vqrdmlshs, gimple_sqrdmlsh,)
+NEON_FUNCTION (vqrdmlsh_lane, vqrdmlshq_lane, vqrdmlsh_laneq, vqrdmlshq_laneq,
+	       vqrdmlshh_lane, vqrdmlshh_laneq, vqrdmlshs_lane, vqrdmlshs_laneq, gimple_sqrdmlsh_lane,)
 }

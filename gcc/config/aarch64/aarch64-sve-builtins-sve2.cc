@@ -339,7 +339,7 @@ public:
     gcc_assert (TYPE_MODE (TREE_TYPE (pg)) == TYPE_MODE (TREE_TYPE (pn)));
 
     if (is_pfalse (pg) || is_pfalse (pn))
-      return f.fold_call_to (build_minus_one_cst (TREE_TYPE (f.lhs)));
+      return f.fold_call_to (build_minus_one_cst (f.ret_type));
 
     if (TREE_CODE (pg) != VECTOR_CST
 	|| TREE_CODE (pn) != VECTOR_CST)
@@ -359,14 +359,13 @@ public:
       {
 	unsigned int idx = m_first ? i : nelts - 1 - i;
 	if (tree_to_shwi (VECTOR_CST_ENCODED_ELT (pa, idx)) != 0)
-	  return f.fold_call_to (build_int_cst (TREE_TYPE (f.lhs),
-						m_first
-						? i / elt_size
-						: (nelts_full_vector - 1
-						   - i / elt_size)));
+	  return f.fold_call_to (
+	    build_int_cst (f.ret_type,
+			   m_first ? i / elt_size
+				   : (nelts_full_vector - 1 - i / elt_size)));
       }
 
-    return f.fold_call_to (build_minus_one_cst (TREE_TYPE (f.lhs)));
+    return f.fold_call_to (build_minus_one_cst (f.ret_type));
   }
 
   rtx
@@ -1004,10 +1003,20 @@ public:
   rtx expand (function_expander &e) const override
   {
     auto mode = e.tuple_mode (0);
-    return e.use_exact_insn (code_for_aarch64_sve_luti (m_bits, mode));
+    return e.use_exact_insn (code_for_aarch64_sve_luti_lane (m_bits, mode));
   }
 
   unsigned int m_bits;
+};
+
+class svluti6_impl : public function_base
+{
+public:
+  rtx expand (function_expander &e) const override
+  {
+    auto mode = e.tuple_mode (0);
+    return e.use_exact_insn (code_for_aarch64_sve_luti6 (mode));
+  }
 };
 
 /* The same as cond_or_uncond_unspec_function but the intrinsics with vector
@@ -1351,5 +1360,7 @@ FUNCTION (svzipq1, svzipq_impl, (0))
 FUNCTION (svzipq2, svzipq_impl, (1))
 FUNCTION (svluti2_lane, svluti_lane_impl, (2))
 FUNCTION (svluti4_lane, svluti_lane_impl, (4))
+FUNCTION (svluti6_lane, svluti_lane_impl, (6))
+FUNCTION (svluti6, svluti6_impl,)
 
 }

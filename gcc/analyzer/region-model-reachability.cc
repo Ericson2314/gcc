@@ -49,57 +49,57 @@ recurse_into_children_p (const symbolic::value_node &val)
 
 reachable_regions::reachable_regions (region_model *model)
 : m_model (model), m_store (model->get_store ()),
-  m_reachable_base_regs (), m_mutable_base_regs ()
+  m_reachable_cluster_regs (), m_mutable_cluster_regs ()
 {
 }
 
 /* Callback called for each cluster when initializing this object.  */
 
 void
-reachable_regions::init_cluster_cb (const region *base_reg,
+reachable_regions::init_cluster_cb (const cluster_region &cluster_reg,
 				    reachable_regions *this_ptr)
 {
-  this_ptr->init_cluster (base_reg);
+  this_ptr->init_cluster (cluster_reg);
 }
 
 /* Called for each cluster when initializing this object.  */
 void
-reachable_regions::init_cluster (const region *base_reg)
+reachable_regions::init_cluster (const cluster_region &cluster_reg)
 {
   /* Mark any globals as mutable (and traverse what they point to).  */
-  const region *parent = base_reg->get_parent_region ();
-  gcc_assert (parent);
-  if (parent->get_kind () == RK_GLOBALS)
-    add (base_reg, true);
+  if (cluster_reg.get_memory_space () == memory_space::globals)
+    add (&cluster_reg, true);
 
   /* Mark any clusters that already escaped in previous unknown calls
      as mutable (and traverse what they currently point to).  */
-  if (m_store->escaped_p (base_reg))
-    add (base_reg, true);
+  if (m_store->escaped_p (cluster_reg))
+    add (&cluster_reg, true);
 
-  if (const symbolic_region *sym_reg = base_reg->dyn_cast_symbolic_region ())
+  if (const symbolic_region *sym_reg = cluster_reg.dyn_cast_symbolic_region ())
     {
       const svalue *ptr = sym_reg->get_pointer ();
       symbolic::liveness_context liveness_ctxt (value_set (), *m_model);
       if (ptr->implicitly_live_p (liveness_ctxt))
-	add (base_reg, true);
+	add (&cluster_reg, true);
       switch (ptr->get_kind ())
 	{
 	default:
 	  break;
 	case SK_INITIAL:
 	  {
-	    /* If BASE_REG is *INIT_VAL(REG) for some other REG, see if REG is
-	       unbound and untouched.  If so, then add BASE_REG as a root.  */
+	    /* If CLUSTER_REG is *INIT_VAL(REG) for some other REG, see if REG is
+	       unbound and untouched.  If so, then add CLUSTER_REG as a root.  */
 	    const initial_svalue *init_sval
 	      = as_a <const initial_svalue *> (ptr);
 	    const region *init_sval_reg = init_sval->get_region ();
-	    const region *other_base_reg = init_sval_reg->get_base_region ();
+	    const cluster_region *other_cluster_reg
+	      = init_sval_reg->get_cluster_region ();
+	    gcc_assert (other_cluster_reg);
 	    const binding_cluster *other_cluster
-	      = m_store->get_cluster (other_base_reg);
+	      = m_store->get_cluster (*other_cluster_reg);
 	    if (other_cluster == nullptr
 		|| !other_cluster->touched_p ())
-	      add (base_reg, true);
+	      add (&cluster_reg, true);
 	  }
 	  break;
 
@@ -108,7 +108,7 @@ reachable_regions::init_cluster (const region *base_reg)
 	    /* If this cluster is due to dereferencing an unknown pointer,
 	       any values written through the pointer could still
 	       be live.  */
-	    add (base_reg, true);
+	    add (&cluster_reg, true);
 	  }
 	  break;
 	}
@@ -122,25 +122,25 @@ reachable_regions::add (const region *reg, bool is_mutable)
 {
   gcc_assert (reg);
 
-  const region *base_reg = const_cast <region *> (reg->get_base_region ());
-  gcc_assert (base_reg);
+  const cluster_region *cluster_reg = reg->get_cluster_region ();
+  gcc_assert (cluster_reg);
 
   /* Bail out if this cluster is already in the sets at the IS_MUTABLE
      level of mutability.  */
-  if (!is_mutable && m_reachable_base_regs.contains (base_reg))
+  if (!is_mutable && m_reachable_cluster_regs.contains (cluster_reg))
     return;
-  m_reachable_base_regs.add (base_reg);
+  m_reachable_cluster_regs.add (cluster_reg);
 
   if (is_mutable)
     {
-      if (m_mutable_base_regs.contains (base_reg))
+      if (m_mutable_cluster_regs.contains (cluster_reg))
 	return;
       else
-	m_mutable_base_regs.add (base_reg);
+	m_mutable_cluster_regs.add (cluster_reg);
     }
 
   /* Add values within the cluster.  If any are pointers, add the pointee.  */
-  if (binding_cluster *bind_cluster = m_store->get_cluster (base_reg))
+  if (binding_cluster *bind_cluster = m_store->get_cluster (*cluster_reg))
     {
       bind_cluster->for_each_value
 	([] (const symbolic::value_node &val,
@@ -201,7 +201,7 @@ reachable_regions::handle_value (const symbolic::value_node &val)
 	    {
 	      m_mutable_svals.insert (sval);
 	    }
-	  add (&ptr->get_base_region (), ptr_is_mutable);
+	  add (&ptr->get_cluster_region (), ptr_is_mutable);
 	}
       if (const svalue *cast = sval->maybe_undo_cast ())
 	handle_value (*cast);
@@ -261,8 +261,8 @@ reachable_regions::handle_parm (const svalue *sval, tree param_type)
     m_mutable_svals.insert (sval);
   else
     m_reachable_svals.insert (sval);
-  if (const region *base_reg = sval->maybe_get_deref_base_region ())
-    add (base_reg, is_mutable);
+  if (const region *cluster_reg = sval->maybe_get_deref_cluster_region ())
+    add (cluster_reg, is_mutable);
   if (auto *sval_from_bv = sval->dyn_cast_svalue_from_bit_vector ())
     {
       auto &bv = sval_from_bv->get_bit_vector ();
@@ -283,17 +283,19 @@ void
 reachable_regions::mark_escaped_clusters (region_model_context *ctxt)
 {
   auto_vec<const function_region *> escaped_fn_regs
-    (m_mutable_base_regs.elements ());
-  for (hash_set<const region *>::iterator iter = m_mutable_base_regs.begin ();
-       iter != m_mutable_base_regs.end (); ++iter)
+    (m_mutable_cluster_regs.elements ());
+  for (hash_set<const cluster_region *>::iterator iter
+	 = m_mutable_cluster_regs.begin ();
+       iter != m_mutable_cluster_regs.end (); ++iter)
     {
-      const region *base_reg = *iter;
-      m_store->mark_as_escaped (base_reg,
+      const cluster_region *cluster_reg = *iter;
+      m_store->mark_as_escaped (cluster_reg,
 				m_model->get_baseline_state ());
 
       /* If we have a function that's escaped, potentially add
 	 it to the worklist.  */
-      if (const function_region *fn_reg = base_reg->dyn_cast_function_region ())
+      if (const function_region *fn_reg
+	    = cluster_reg->dyn_cast_function_region ())
 	escaped_fn_regs.quick_push (fn_reg);
     }
   if (ctxt)
@@ -337,11 +339,11 @@ reachable_regions::dump_to_pp (pretty_printer *pp) const
 {
   pp_string (pp, "reachable clusters: ");
   pp_newline (pp);
-  dump_set (m_reachable_base_regs, pp);
+  dump_set (m_reachable_cluster_regs, pp);
 
   pp_string (pp, "mutable clusters: ");
   pp_newline (pp);
-  dump_set (m_mutable_base_regs, pp);
+  dump_set (m_mutable_cluster_regs, pp);
 
   pp_string (pp, "reachable svals: ");
   pp_newline (pp);

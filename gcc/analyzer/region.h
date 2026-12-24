@@ -44,19 +44,18 @@ enum class memory_space
   private_
 };
 
+extern const char *
+get_dump_name (memory_space);
+
 /* An enum for discriminating between the different concrete subclasses
    of region.  */
 
 enum region_kind
 {
   RK_FRAME,
-  RK_GLOBALS,
-  RK_CODE,
+  RK_MEMORY_SPACE,
   RK_FUNCTION,
   RK_LABEL,
-  RK_STACK,
-  RK_HEAP,
-  RK_THREAD_LOCAL,
   RK_ROOT,
   RK_SYMBOLIC,
   RK_DECL,
@@ -81,20 +80,27 @@ enum region_kind
    inheritance, and with region_kinds shown for the concrete subclasses):
 
    region
-     space_region
-       frame_region (RK_FRAME): a function frame on the stack
-       globals_region (RK_GLOBALS): holds globals variables (data and bss)
-       code_region (RK_CODE): represents the code segment, containing functions
-       stack_region (RK_STACK): a stack, containing all stack frames
-       heap_region (RK_HEAP): the heap, containing heap_allocated_regions
-       thread_local_region (RK_THREAD_LOCAL): thread-local data for the thread
-                                              being analyzed
+     frame_region (RK_FRAME): a function frame on the stack
+     memory_space_region (RK_MEMORY_SPACE): a region for a particular
+					    memory_space
      root_region (RK_ROOT): the top-level region
-     function_region (RK_FUNCTION): the code for a particular function
-     label_region (RK_LABEL): a particular label within a function
-     symbolic_region (RK_SYMBOLIC): dereferencing a symbolic pointer
-     decl_region (RK_DECL): the memory occupied by a particular global, local,
-			    or SSA name
+     cluster_region
+       alloca_region (RK_ALLOCA): an untyped region dynamically allocated on the
+				  stack via "alloca"
+       decl_region (RK_DECL): the memory occupied by a particular global, local,
+			      or SSA name
+       errno_region (RK_ERRNO): a region for holding "errno"
+       function_region (RK_FUNCTION): the code for a particular function
+       heap_allocated_region (RK_HEAP_ALLOCATED): an untyped region dynamically
+						  allocated on the heap via
+						  "malloc" or similar
+       label_region (RK_LABEL): a particular label within a function
+       private_region (RK_PRIVATE): a region for internal state of an API
+       string_region (RK_STRING): a region for a STRING_CST
+       symbolic_region (RK_SYMBOLIC): dereferencing a symbolic pointer
+       var_arg_region (RK_VAR_ARG): a region for the N-th vararg within a
+				    frame_region for a variadic call
+       unknown_region (RK_UNKNOWN): for handling unimplemented tree codes.
      field_region (RK_FIELD): the memory occupied by a field within a struct
 			      or union
      element_region (RK_ELEMENT): an element within an array
@@ -104,19 +110,37 @@ enum region_kind
 			      within its parent
      cast_region (RK_CAST): a region that views another region using a
 			    different type
-     heap_allocated_region (RK_HEAP_ALLOCATED): an untyped region dynamically
-						allocated on the heap via
-						"malloc" or similar
-     alloca_region (RK_ALLOCA): an untyped region dynamically allocated on the
-				stack via "alloca"
-     string_region (RK_STRING): a region for a STRING_CST
      bit_range_region (RK_BIT_RANGE): a region for a specific range of bits
-				      within another region
-     var_arg_region (RK_VAR_ARG): a region for the N-th vararg within a
-				  frame_region for a variadic call
-     errno_region (RK_ERRNO): a region for holding "errno"
-     private_region (RK_PRIVATE): a region for internal state of an API
-     unknown_region (RK_UNKNOWN): for handling unimplemented tree codes.  */
+				      within another region.
+
+   For this example code:
+
+   .   extern int arr[10];
+   .   void foo ()
+   .   {
+   .      int *p = (int *)malloc (sizeof (int));
+   .      [...etc...].
+
+   the *object* hierarchy, in terms of the ancestry expressed by the
+   get_parent () pointers of region *instances*, might look something like
+   this:
+
+   .   root (RK_ROOT)
+   .   +- memory_space_region for memory_space::globals (RK_MEMORY_SPACE)
+   .   |  |  (all descendents have m_mem_space == memory_space::globals)
+   .   |  `- [C] decl_region for 'arr[10]'  (RK_DECL)
+   .   |     `- element_region for 'arr[3]' (RK_ELEMENT)
+   .   +- memory_space_region for memory_space::heap (RK_MEMORY_SPACE)
+   .   |  |  (all descendents have m_mem_space == memory_space::heap)
+   .   |  `- [C] heap_allocated_region for '*p'
+   .   +- memory_space_region for memory_space::stack (RK_MEMORY_SPACE)
+   .   |  |  (all descendents have m_mem_space == memory_space::stack)
+   .   |  +- frame_region (RK_FRAME)
+   .   |  +- frame_region (RK_FRAME)
+   .   |  `- frame_region (RK_FRAME)
+   .   |     `- [C] decl_region for 'p'  (RK_DECL)
+
+   where [C] denotes a cluster region.  */
 
 /* Abstract base class for representing ways of accessing chunks of memory.
 
@@ -171,11 +195,11 @@ public:
   virtual void accept (visitor *v) const;
 
   const region *get_parent_region () const { return m_parent; }
-  const region *get_base_region () const;
+  const cluster_region *get_cluster_region () const { return m_cluster_reg; }
   bool base_region_p () const;
   bool descendent_of_p (const region *elder) const;
   const frame_region *maybe_get_frame_region () const;
-  memory_space get_memory_space () const;
+  memory_space get_memory_space () const { return m_mem_space; }
   bool can_have_initial_svalue_p () const;
   const svalue *get_initial_value_at_main (region_model_manager *mgr) const;
 
@@ -241,17 +265,17 @@ public:
 
   bool symbolic_p () const;
 
-  /* For most base regions it makes sense to track the bindings of the region
-     within the store.  As an optimization, some are not tracked (to avoid
-     bloating the store object with redundant binding clusters).  */
-  virtual bool tracked_p () const { return true; }
-
   bool is_named_decl_p (const char *decl_name) const;
 
   bool empty_p (region_model_manager &mgr) const;
 
  protected:
-  region (complexity c, symbolic::node::id_t id, const region *parent, tree type);
+  region (complexity c,
+	  symbolic::node::id_t id,
+	  const region *parent,
+	  const cluster_region *cluster_reg,
+	  memory_space mem_space,
+	  tree type);
 
   std::unique_ptr<json::object>
   make_json_obj (const char *type_name) const;
@@ -272,7 +296,24 @@ public:
   add_dump_widget_children_for_region (text_art::tree_widget &,
 				       symbolic::node_dump_state &nds) const;
 
+  /* The immediate parent (if any) of this node.  */
   const region *m_parent;
+
+  /* The region within the ancestry of this region that identifies which
+     cluster (if any) they should be partitioned into within the store.
+
+     (This is sometimes called the "base region" in existing code, but that
+     term is confusing so I'm deprecating it)
+
+     Regions within the same struct/union/array are in the same cluster.
+     Different decls are in different clusters.
+     Instances of cluster_region have "this" as their m_cluster_reg.
+     Nodes above the level of clusters (e.g. memory_space_region) have
+     nullptr for their m_cluster_reg.  */
+  const cluster_region *m_cluster_reg;
+
+  memory_space m_mem_space;
+
   tree m_type;
 
   mutable std::unique_ptr<symbolic::memory_offset> m_cached_memory_offset;
@@ -296,18 +337,54 @@ is_a_helper <const region *>::test (const region *)
 
 namespace ana {
 
-/* Abstract subclass of region, for regions that represent an untyped
-   space within memory, such as the stack or the heap.  */
+/* Concrete subclass of region, for regions that represent an untyped
+   space within memory, such as the stack or the heap.
+   Child regions "inherit" its memory_space value.  */
 
-class space_region : public region
+class memory_space_region : public region
 {
-protected:
-  space_region (symbolic::node::id_t id, const region *parent)
-  : region (complexity (parent), id, parent, NULL_TREE)
+public:
+  memory_space_region (symbolic::node::id_t id, const region *parent,
+		       memory_space mem_space)
+  : region (complexity (parent), id, parent,
+	    nullptr, // no cluster
+	    mem_space,
+	    NULL_TREE) // no type
   {}
+
+  /* region vfuncs.  */
+  enum region_kind
+  get_kind () const final override { return RK_MEMORY_SPACE; }
+
+  void
+  dump_to_pp (pretty_printer *pp, bool simple) const final override;
+
+  void
+  print_region_for_dump_widget_label (pretty_printer *pp) const final override;
+
+  void
+  accept_node_visitor (symbolic::node_visitor &v) const final override;
+
+  std::unique_ptr<json::object>
+  to_json () const final override;
+
+  std::unique_ptr<diagnostics::markup::node>
+  make_markup_node (symbolic::markup_context &markup_ctxt) const final override;
 };
 
-/* Concrete space_region subclass, representing a function frame on the stack,
+} // namespace ana
+
+template <>
+template <>
+inline bool
+is_a_helper <const memory_space_region *>::test (const region *reg)
+{
+  return reg->get_kind () == RK_MEMORY_SPACE;
+}
+
+namespace ana {
+
+/* Concrete region subclass, representing a function frame on the stack,
    to contain the locals.
    The parent is the stack region; there's also a hierarchy of call-stack
    prefixes expressed via m_calling_frame.
@@ -319,7 +396,7 @@ protected:
    where the parent region for each of the frames is the "stack" region.
    The index is the count of frames earlier than this in the stack.  */
 
-class frame_region : public space_region
+class frame_region : public region
 {
 public:
   /* A support class for uniquifying instances of frame_region.  */
@@ -357,10 +434,18 @@ public:
     const function *m_fun;
   };
 
-  frame_region (symbolic::node::id_t id, const region *parent,
+  frame_region (symbolic::node::id_t id,
+		const region &parent,
 		const frame_region *calling_frame,
-		const function &fun, int index)
-  : space_region (id, parent), m_calling_frame (calling_frame),
+		const function &fun,
+		int index)
+  : region (complexity (&parent),
+	    id,
+	    &parent,
+	    nullptr, // no cluster
+	    parent.get_memory_space (),
+	    NULL_TREE),
+    m_calling_frame (calling_frame),
     m_fun (fun), m_index (index)
   {}
   ~frame_region ();
@@ -431,85 +516,64 @@ template <> struct default_hash_traits<frame_region::key_t>
 
 namespace ana {
 
-/* Concrete space_region subclass, to hold global variables (data and bss).  */
+/* Abstract subclass of region for those regions that are the "top-level"
+   within the store and thus get their own binding_cluster.
+   All regions within the same struct/union/array are in the same cluster,
+   whereas different decls are in different clusters.
 
-class globals_region : public space_region
-{
- public:
-  globals_region (symbolic::node::id_t id, const region *parent)
-  : space_region (id, parent)
-  {}
+   (This is sometimes called the "base region" in existing code, but that
+   term is confusing so I'm deprecating it)
 
-  /* region vfuncs.  */
-  enum region_kind get_kind () const final override { return RK_GLOBALS; }
-  void dump_to_pp (pretty_printer *pp, bool simple) const final override;
-  void print_region_for_dump_widget_label (pretty_printer *pp) const final override;
-  void
-  accept_node_visitor (symbolic::node_visitor &v) const final override;
+   A cluster_region and its descendents will all have "this" as the result
+   of their get_cluster_region ().  */
 
-  std::unique_ptr<json::object>
-  to_json () const final override;
-
-  std::unique_ptr<diagnostics::markup::node>
-  make_markup_node (symbolic::markup_context &markup_ctxt) const final override;
-};
-
-} // namespace ana
-
-template <>
-template <>
-inline bool
-is_a_helper <const globals_region *>::test (const region *reg)
-{
-  return reg->get_kind () == RK_GLOBALS;
-}
-
-namespace ana {
-
-/* Concrete space_region subclass, representing the code segment
-   containing functions.  */
-
-class code_region : public space_region
+class cluster_region : public region
 {
 public:
-  code_region (symbolic::node::id_t id, const region *parent)
-  : space_region (id, parent)
+  /* For most cluster regions it makes sense to track the bindings of the region
+     within the store.  As an optimization, some are not tracked (to avoid
+     bloating the store object with redundant binding clusters).  */
+  virtual bool tracked_p () const { return true; }
+
+protected:
+  cluster_region (complexity c, symbolic::node::id_t id,
+		  const region &parent, tree type)
+  : region (c, id, &parent,
+	    this, // this is its own cluster_region
+	    parent.get_memory_space (),
+	    type)
   {}
 
-  /* region vfuncs.  */
-  void dump_to_pp (pretty_printer *pp, bool simple) const final override;
-  void print_region_for_dump_widget_label (pretty_printer *pp) const final override;
-  void
-  accept_node_visitor (symbolic::node_visitor &v) const final override;
-  std::unique_ptr<json::object>
-  to_json () const final override;
-
-  std::unique_ptr<diagnostics::markup::node>
-  make_markup_node (symbolic::markup_context &markup_ctxt) const final override;
-
-  enum region_kind get_kind () const final override { return RK_CODE; }
+  /* An overload for specifying a memory space, rather than
+     reusing the parent's.  */
+  cluster_region (complexity c, symbolic::node::id_t id,
+		  const region &parent,
+		  memory_space mem_space,
+		  tree type)
+  : region (c, id, &parent,
+	    this, // this is its own cluster_region
+	    mem_space,
+	    type)
+  {}
 };
 
-} // namespace ana
-
-template <>
-template <>
 inline bool
-is_a_helper <const code_region *>::test (const region *reg)
+region::base_region_p () const
 {
-  return reg->get_kind () == RK_CODE;
+  return m_cluster_reg == this;
 }
 
-namespace ana {
-
-/* Concrete region subclass.  A region representing the code for
+/* Concrete cluster_region subclass.  A region representing the code for
    a particular function.  */
 
-class function_region : public region
+class function_region : public cluster_region
 {
 public:
-  function_region (symbolic::node::id_t id, const code_region *parent, tree fndecl)
-  : region (complexity (parent), id, parent, TREE_TYPE (fndecl)),
+  function_region (symbolic::node::id_t id,
+		   const memory_space_region &parent,
+		   tree fndecl)
+  : cluster_region (complexity (&parent), id, parent,
+		    TREE_TYPE (fndecl)),
     m_fndecl (fndecl)
   {
     gcc_assert (FUNC_OR_METHOD_TYPE_P (TREE_TYPE (fndecl)));
@@ -548,14 +612,17 @@ is_a_helper <const function_region *>::test (const region *reg)
 
 namespace ana {
 
-/* Concrete region subclass.  A region representing a particular label
+/* Concrete cluster_region subclass.  A region representing a particular label
    within a function.  */
 
-class label_region : public region
+class label_region : public cluster_region
 {
 public:
-  label_region (symbolic::node::id_t id, const function_region *parent, tree label)
-  : region (complexity (parent), id, parent, NULL_TREE), m_label (label)
+  label_region (symbolic::node::id_t id,
+		const function_region &parent,
+		tree label)
+  : cluster_region (complexity (&parent), id, parent, NULL_TREE),
+    m_label (label)
   {
     gcc_assert (TREE_CODE (label) == LABEL_DECL);
   }
@@ -586,107 +653,6 @@ inline bool
 is_a_helper <const label_region *>::test (const region *reg)
 {
   return reg->get_kind () == RK_LABEL;
-}
-
-namespace ana {
-
-/* Concrete space_region subclass representing a stack, containing all stack
-   frames.  */
-
-class stack_region : public space_region
-{
-public:
-  stack_region (symbolic::node::id_t id, region *parent)
-  : space_region (id, parent)
-  {}
-
-  void dump_to_pp (pretty_printer *pp, bool simple) const final override;
-  void print_region_for_dump_widget_label (pretty_printer *pp) const final override;
-  void
-  accept_node_visitor (symbolic::node_visitor &v) const final override;
-  std::unique_ptr<json::object>
-  to_json () const final override;
-  std::unique_ptr<diagnostics::markup::node>
-  make_markup_node (symbolic::markup_context &markup_ctxt) const final override;
-
-  enum region_kind get_kind () const final override { return RK_STACK; }
-};
-
-} // namespace ana
-
-template <>
-template <>
-inline bool
-is_a_helper <const stack_region *>::test (const region *reg)
-{
-  return reg->get_kind () == RK_STACK;
-}
-
-namespace ana {
-
-/* Concrete space_region subclass: a region within which regions can be
-   dynamically allocated.  */
-
-class heap_region : public space_region
-{
-public:
-  heap_region (symbolic::node::id_t id, region *parent)
-  : space_region (id, parent)
-  {}
-
-  enum region_kind get_kind () const final override { return RK_HEAP; }
-  void dump_to_pp (pretty_printer *pp, bool simple) const final override;
-  void print_region_for_dump_widget_label (pretty_printer *pp) const final override;
-  std::unique_ptr<json::object>
-  to_json () const final override;
-  std::unique_ptr<diagnostics::markup::node>
-  make_markup_node (symbolic::markup_context &markup_ctxt) const final override;
-
-  void
-  accept_node_visitor (symbolic::node_visitor &v) const final override;
-};
-
-} // namespace ana
-
-template <>
-template <>
-inline bool
-is_a_helper <const heap_region *>::test (const region *reg)
-{
-  return reg->get_kind () == RK_HEAP;
-}
-
-namespace ana {
-
-/* Concrete space_region subclass: thread-local data for the thread
-   being analyzed.  */
-
-class thread_local_region : public space_region
-{
-public:
-  thread_local_region (symbolic::node::id_t id, region *parent)
-  : space_region (id, parent)
-  {}
-
-  enum region_kind get_kind () const final override { return RK_THREAD_LOCAL; }
-  void dump_to_pp (pretty_printer *pp, bool simple) const final override;
-  void print_region_for_dump_widget_label (pretty_printer *pp) const final override;
-  void
-  accept_node_visitor (symbolic::node_visitor &v) const final override;
-  std::unique_ptr<json::object>
-  to_json () const final override;
-  std::unique_ptr<diagnostics::markup::node>
-  make_markup_node (symbolic::markup_context &markup_ctxt) const final override;
-};
-
-} // namespace ana
-
-template <>
-template <>
-inline bool
-is_a_helper <const thread_local_region *>::test (const region *reg)
-{
-  return reg->get_kind () == RK_THREAD_LOCAL;
 }
 
 namespace ana {
@@ -729,7 +695,7 @@ namespace ana {
 /* Concrete region subclass: a region to use when dereferencing an unknown
    pointer.  */
 
-class symbolic_region : public region
+class symbolic_region : public cluster_region
 {
 public:
   /* A support class for uniquifying instances of symbolic_region.  */
@@ -766,7 +732,9 @@ public:
     const svalue *m_sval_ptr;
   };
 
-  symbolic_region (symbolic::node::id_t id, region *parent, const svalue *sval_ptr);
+  symbolic_region (symbolic::node::id_t id,
+		   const region &parent,
+		   const svalue *sval_ptr);
 
   const symbolic_region *
   dyn_cast_symbolic_region () const final override { return this; }
@@ -791,6 +759,10 @@ public:
   const svalue *get_pointer () const { return m_sval_ptr; }
 
 private:
+  static memory_space
+  calc_memory_space (const region &parent,
+		     const svalue &sval_ptr);
+
   const svalue *m_sval_ptr;
 };
 
@@ -816,11 +788,12 @@ namespace ana {
    variable (whether for a global or a local).
    Also used for representing SSA names, as if they were locals.  */
 
-class decl_region : public region
+class decl_region : public cluster_region
 {
 public:
-  decl_region (symbolic::node::id_t id, const region *parent, tree decl)
-  : region (complexity (parent), id, parent, TREE_TYPE (decl)), m_decl (decl),
+  decl_region (symbolic::node::id_t id, const region &parent, tree decl)
+  : cluster_region (complexity (&parent), id, parent, TREE_TYPE (decl)),
+    m_decl (decl),
     m_tracked (calc_tracked_p (decl)),
     m_ctor_bit_contents (nullptr)
   {}
@@ -929,8 +902,11 @@ public:
     tree m_field;
   };
 
-  field_region (symbolic::node::id_t id, const region *parent, tree field)
-  : region (complexity (parent), id, parent, TREE_TYPE (field)),
+  field_region (symbolic::node::id_t id, const region &parent, tree field)
+  : region (complexity (&parent), id, &parent,
+	    parent.get_cluster_region (),
+	    parent.get_memory_space (),
+	    TREE_TYPE (field)),
     m_field (field)
   {}
 
@@ -1026,9 +1002,14 @@ public:
     const svalue *m_index;
   };
 
-  element_region (symbolic::node::id_t id, const region *parent, tree element_type,
+  element_region (symbolic::node::id_t id,
+		  const region &parent,
+		  tree element_type,
 		  const svalue *index)
-  : region (complexity::from_pair (parent, index), id, parent, element_type),
+  : region (complexity::from_pair (&parent, index), id, &parent,
+	    parent.get_cluster_region (),
+	    parent.get_memory_space (),
+	    element_type),
     m_index (index)
   {}
 
@@ -1132,9 +1113,12 @@ public:
     const svalue *m_byte_offset;
   };
 
-  offset_region (symbolic::node::id_t id, const region *parent, tree type,
+  offset_region (symbolic::node::id_t id, const region &parent, tree type,
 		 const svalue *byte_offset)
-  : region (complexity::from_pair (parent, byte_offset), id, parent, type),
+  : region (complexity::from_pair (&parent, byte_offset), id, &parent,
+	    parent.get_cluster_region (),
+	    parent.get_memory_space (),
+	    type),
     m_byte_offset (byte_offset)
   {}
 
@@ -1242,10 +1226,13 @@ public:
     const svalue *m_end_offset;
   };
 
-  sized_region (symbolic::node::id_t id, const region *parent, tree type,
+  sized_region (symbolic::node::id_t id, const region &parent, tree type,
 		const svalue *byte_size_sval)
-  : region (complexity::from_pair (parent, byte_size_sval),
-	    id, parent, type),
+  : region (complexity::from_pair (&parent, byte_size_sval),
+	    id, &parent,
+	    parent.get_cluster_region (),
+	    parent.get_memory_space (),
+	    type),
     m_byte_size_sval (byte_size_sval)
   {}
 
@@ -1342,9 +1329,11 @@ public:
     tree m_type;
   };
 
-  cast_region (symbolic::node::id_t id, const region *parent, tree type)
-  : region (complexity (parent), id,
-	    parent, type)
+  cast_region (symbolic::node::id_t id, const region &parent, tree type)
+  : region (complexity (&parent), id, &parent,
+	    parent.get_cluster_region (),
+	    parent.get_memory_space (),
+	    type)
   {}
 
   enum region_kind get_kind () const final override { return RK_CAST; }
@@ -1393,11 +1382,11 @@ namespace ana {
 /* An untyped region dynamically allocated on the heap via "malloc"
    or similar.  */
 
-class heap_allocated_region : public region
+class heap_allocated_region : public cluster_region
 {
 public:
-  heap_allocated_region (symbolic::node::id_t id, const region *parent)
-  : region (complexity (parent), id, parent, NULL_TREE)
+  heap_allocated_region (symbolic::node::id_t id, const region &parent)
+  : cluster_region (complexity (parent), id, parent, NULL_TREE)
   {}
 
   enum region_kind
@@ -1418,11 +1407,11 @@ public:
 
 /* An untyped region dynamically allocated on the stack via "alloca".  */
 
-class alloca_region : public region
+class alloca_region : public cluster_region
 {
 public:
-  alloca_region (symbolic::node::id_t id, const frame_region *parent)
-  : region (complexity (parent), id, parent, NULL_TREE)
+  alloca_region (symbolic::node::id_t id, const frame_region &parent)
+  : cluster_region (complexity (parent), id, parent, NULL_TREE)
   {}
 
   enum region_kind get_kind () const final override { return RK_ALLOCA; }
@@ -1442,11 +1431,11 @@ public:
 
 /* A region for a STRING_CST.  */
 
-class string_region : public region
+class string_region : public cluster_region
 {
 public:
-  string_region (symbolic::node::id_t id, const region *parent, tree string_cst)
-  : region (complexity (parent), id, parent, TREE_TYPE (string_cst)),
+  string_region (symbolic::node::id_t id, const region &parent, tree string_cst)
+  : cluster_region (complexity (&parent), id, parent, TREE_TYPE (string_cst)),
     m_string_cst (string_cst)
   {}
 
@@ -1482,6 +1471,14 @@ template <>
 template <>
 inline bool
 is_a_helper <const string_region *>::test (const region *reg)
+{
+  return reg->get_kind () == RK_STRING;
+}
+
+template <>
+template <>
+inline bool
+is_a_helper <const string_region *>::test (const cluster_region *reg)
 {
   return reg->get_kind () == RK_STRING;
 }
@@ -1532,9 +1529,12 @@ public:
     concrete_bit_range m_bits;
   };
 
-  bit_range_region (symbolic::node::id_t id, const region *parent, tree type,
+  bit_range_region (symbolic::node::id_t id, const region &parent, tree type,
 		    const concrete_bit_range &bits)
-  : region (complexity (parent), id, parent, type),
+  : region (complexity (&parent), id, &parent,
+	    parent.get_cluster_region (),
+	    parent.get_memory_space (),
+	    type),
     m_bits (bits)
   {}
 
@@ -1596,7 +1596,7 @@ namespace ana {
 
 /* A region for the N-th vararg within a frame_region for a variadic call.  */
 
-class var_arg_region : public region
+class var_arg_region : public cluster_region
 {
 public:
   /* A support class for uniquifying instances of var_arg_region.  */
@@ -1637,9 +1637,9 @@ public:
     unsigned m_idx;
   };
 
-  var_arg_region (symbolic::node::id_t id, const frame_region *parent,
+  var_arg_region (symbolic::node::id_t id, const frame_region &parent,
 		  unsigned idx)
-  : region (complexity (parent), id, parent, NULL_TREE),
+  : cluster_region (complexity (&parent), id, parent, NULL_TREE),
     m_idx (idx)
   {}
 
@@ -1686,11 +1686,11 @@ namespace ana {
 
 /* A region for errno for the current thread.  */
 
-class errno_region : public region
+class errno_region : public cluster_region
 {
 public:
-  errno_region (symbolic::node::id_t id, const thread_local_region *parent)
-  : region (complexity (parent), id, parent, integer_type_node)
+  errno_region (symbolic::node::id_t id, const region &parent)
+  : cluster_region (complexity (&parent), id, parent, integer_type_node)
   {}
 
   enum region_kind get_kind () const final override { return RK_ERRNO; }
@@ -1726,12 +1726,12 @@ namespace ana {
    These are owned by known_function instances, rather than the
    region_model_manager.  */
 
-class private_region : public region
+class private_region : public cluster_region
 {
 public:
-  private_region (unsigned id, const region *parent, tree type,
+  private_region (unsigned id, const region &parent, tree type,
 		  const char *desc)
-  : region (complexity (parent), id, parent, type),
+  : cluster_region (complexity (&parent), id, parent, type),
     m_desc (desc)
   {}
 
@@ -1766,11 +1766,11 @@ namespace ana {
 
 /* An unknown region, for handling unimplemented tree codes.  */
 
-class unknown_region : public region
+class unknown_region : public cluster_region
 {
 public:
-  unknown_region (symbolic::node::id_t id, const region *parent, tree type)
-  : region (complexity (parent), id, parent, type)
+  unknown_region (symbolic::node::id_t id, const region &parent, tree type)
+  : cluster_region (complexity (&parent), id, parent, type)
   {}
 
   enum region_kind get_kind () const final override { return RK_UNKNOWN; }

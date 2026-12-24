@@ -3161,7 +3161,9 @@ gfc_variable_attr (gfc_expr *expr)
     }
 
   optional = attr.optional;
-  if (sym->ts.type == BT_CLASS && sym->attr.class_ok && sym->ts.u.derived)
+  if (sym->ts.type == BT_CLASS
+      && sym->ts.u.derived
+      && sym->ts.u.derived->attr.is_class)
     {
       dimension = CLASS_DATA (sym)->attr.dimension;
       codimension = CLASS_DATA (sym)->attr.codimension;
@@ -3180,20 +3182,39 @@ gfc_variable_attr (gfc_expr *expr)
   if (pointer || attr.proc_pointer)
     target = 1;
 
-  /* F2018:11.1.3.3: Other attributes of associate names
+  /* F2023:11.1.3.3: Other attributes of associate names
      "The associating entity does not have the ALLOCATABLE or POINTER
      attributes; it has the TARGET attribute if and only if the selector is
      a variable and has either the TARGET or POINTER attribute."  */
   if (sym->attr.associate_var && sym->assoc && sym->assoc->target)
     {
-      if (sym->assoc->target->expr_type == EXPR_VARIABLE)
+      gfc_expr *tgt = sym->assoc->target;
+
+      if (tgt->expr_type == EXPR_VARIABLE)
 	{
 	  symbol_attribute tgt_attr;
-	  tgt_attr = gfc_expr_attr (sym->assoc->target);
+
+	  /* The _data reference that narrows a SELECT TYPE selector is a
+	     pointer whatever the selector is, so query the selector.  */
+	  if (tgt->ref && !tgt->ref->next && tgt->ref->type == REF_COMPONENT
+	      && tgt->ref->u.c.component
+	      && strcmp (tgt->ref->u.c.component->name, "_data") == 0)
+	    {
+	      gfc_expr *bare = gfc_get_variable_expr (tgt->symtree);
+	      tgt_attr = gfc_expr_attr (bare);
+	      gfc_free_expr (bare);
+	    }
+	  else
+	    tgt_attr = gfc_expr_attr (tgt);
 	  target = (tgt_attr.pointer || tgt_attr.target);
 	}
       else
 	target = 0;
+
+      /* SELECT RANK's associating entity has the selector's ALLOCATABLE
+	 and POINTER attributes (F2023:11.1.10.3).  */
+      if (!sym->attr.select_rank_temporary)
+	pointer = allocatable = 0;
     }
 
   for (ref = expr->ref; ref; ref = ref->next)
@@ -3240,31 +3261,31 @@ gfc_variable_attr (gfc_expr *expr)
       case REF_COMPONENT:
 	comp = ref->u.c.component;
 	if (!(current_ts->type == BT_CLASS
+	      && current_ts->u.derived
 	      && current_ts->u.derived->attr.is_class
 	      && strcmp (comp->name, "_data") == 0))
 	  {
 	    optional = false;
 	    attr = comp->attr;
-	  }
-	current_ts = &sym->ts;
-
-	if (comp->ts.type == BT_CLASS)
-	  {
-	    dimension = CLASS_DATA (comp)->attr.dimension;
-	    codimension = CLASS_DATA (comp)->attr.codimension;
-	    pointer = CLASS_DATA (comp)->attr.class_pointer;
-	    allocatable = CLASS_DATA (comp)->attr.allocatable;
-	  }
-	else
-	  {
-	    dimension = comp->attr.dimension;
-	    codimension = comp->attr.codimension;
-	    if (expr->ts.type == BT_CLASS && strcmp (comp->name, "_data") == 0)
-	      pointer = comp->attr.class_pointer;
+	    if (comp->ts.type == BT_CLASS
+		&& comp->ts.u.derived
+		&& comp->ts.u.derived->attr.is_class)
+	      {
+		dimension = CLASS_DATA (comp)->attr.dimension;
+		codimension = CLASS_DATA (comp)->attr.codimension;
+		pointer = CLASS_DATA (comp)->attr.class_pointer;
+		allocatable = CLASS_DATA (comp)->attr.allocatable;
+	      }
 	    else
-	      pointer = comp->attr.pointer;
-	    allocatable = comp->attr.allocatable;
+	      {
+		dimension = comp->attr.dimension;
+		codimension = comp->attr.codimension;
+		pointer = comp->attr.pointer;
+		allocatable = comp->attr.allocatable;
+	      }
 	  }
+	current_ts = &comp->ts;
+
 	if (pointer || attr.proc_pointer)
 	  target = 1;
 
@@ -4670,9 +4691,18 @@ match_variable (gfc_expr **result, int equiv_flag, int host_flag)
      we force the changed_symbols mechanism to work by setting
      host_flag to 0. This prevents valid symbols that have the name
      of keywords, such as 'end', being turned into variables by
-     failed matching to assignments for, e.g., END INTERFACE.  */
-  if (gfc_current_state () == COMP_MODULE
-      || gfc_current_state () == COMP_SUBMODULE
+     failed matching to assignments for, e.g., END INTERFACE.
+
+     However, for OpenMP's declare mapper, besides mapping variables
+     for the derived type, any other visible variable may be matched;
+     as iterators create a subnamespace, the parent check is required
+     as well.  */
+  bool in_omp_declare_mapper = (gfc_current_ns->omp_udm_ns
+				|| (gfc_current_ns->parent
+				    && gfc_current_ns->parent->omp_udm_ns));
+  if (((gfc_current_state () == COMP_MODULE
+	|| gfc_current_state () == COMP_SUBMODULE)
+       && !in_omp_declare_mapper)
       || gfc_current_state () == COMP_INTERFACE
       || gfc_current_state () == COMP_CONTAINS)
     host_flag = 0;

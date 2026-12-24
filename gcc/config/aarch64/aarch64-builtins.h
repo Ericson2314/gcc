@@ -50,9 +50,6 @@ enum aarch64_type_qualifiers
   /* Lane indices selected in pairs. - must be in range, and flipped for
      bigendian.  */
   qualifier_lane_pair_index = 1 << 11,
-  /* Lane indices selected in quadtuplets. - must be in range, and flipped for
-     bigendian.  */
-  qualifier_lane_quadtup_index = 1 << 12,
   /* Modal FP types.  */
   qualifier_modal_float = 1 << 13,
 };
@@ -107,5 +104,10 @@ struct GTY(()) aarch64_simd_type_info_trees
 extern const aarch64_simd_type_info aarch64_simd_types[];
 extern aarch64_simd_type_info_trees aarch64_simd_types_trees[];
 extern tree aarch64_simd_tuple_types[ARM_NEON_H_TYPES_LAST][3];
+
+/* Shared with the pragma-based builtin folders, which do the same
+   lo-to-high-form rewriting for the families they have taken over.  */
+extern tree aarch64_v128_highpart_src_reg (const_tree);
+extern tree aarch64_build_vector_cst (const_tree, tree);
 
 #endif

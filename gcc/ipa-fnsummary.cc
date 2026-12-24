@@ -665,20 +665,82 @@ fold_string_char_compare (tree str, enum tree_code code, tree val,
    the offset, or NULL_TREE otherwise.  */
 
 static tree
-evaluate_unknown_offset_condition (struct condition *c,
+evaluate_unknown_offset_condition (struct cgraph_node *node,
+				   struct condition *c,
 				   ipa_auto_call_arg_values *avals)
 {
-  gcc_checking_assert (c->agg_contents && c->unknown_offset);
+  gcc_checking_assert (c->agg_contents);
+  gcc_checking_assert (c->offset >= -1);
+
+  if (!opt_for_fn (node->decl, flag_delete_null_pointer_checks)
+      || targetm.addr_space.zero_address_valid (ADDR_SPACE_GENERIC))
+    return NULL_TREE;
 
   /* TODO: Support conversions in c->param_ops.  */
   if (!vec_safe_is_empty (c->param_ops))
     return NULL_TREE;
 
-  if (!c->by_ref || !c->val || TREE_CODE (c->val) != INTEGER_CST)
+  if (!c->val || TREE_CODE (c->val) != INTEGER_CST)
     return NULL_TREE;
 
-  tree sval = avals->safe_sval_at (c->operand_num);
-  if (!sval || TREE_CODE (sval) != ADDR_EXPR)
+  if (!c->type
+      || TREE_CODE (c->type) != INTEGER_TYPE
+      || TYPE_PRECISION (c->type) != BITS_PER_UNIT)
+    return NULL_TREE;
+
+  switch (c->code)
+    {
+    case EQ_EXPR:
+    case NE_EXPR:
+    case LT_EXPR:
+    case LE_EXPR:
+    case GT_EXPR:
+    case GE_EXPR:
+      break;
+    default:
+      return NULL_TREE;
+    }
+
+  /* Three cases reach here:
+     1) c->unknown_offset && c->offset == -1: direct unknown-offset pointer
+        dereference (*(parm + ?)); check known sval or unknown-offset base sval.
+     2) c->unknown_offset && c->offset >= 0: dereference at unknown offset of
+        a pointer loaded from aggregate bit offset c->offset; look up base sval
+        from m_known_aggs at c->offset.
+     3) !c->unknown_offset && c->by_ref: exact-offset 1-byte read from a pointer
+        whose caller value is only known as an unknown-offset base pointer.  */
+  tree sval = NULL_TREE;
+  if (c->unknown_offset)
+    {
+      if (c->offset == -1)
+	{
+	  if (!c->by_ref)
+	    return NULL_TREE;
+	  sval = avals->safe_sval_at (c->operand_num);
+	  if (!sval || sval == error_mark_node)
+	    sval = avals->safe_base_sval_at (c->operand_num);
+	}
+      else
+	{
+	  if ((c->offset % BITS_PER_UNIT) != 0)
+	    return NULL_TREE;
+	  ipa_argagg_value_list avs (avals);
+	  sval = avs.get_base_value (c->operand_num, c->offset / BITS_PER_UNIT,
+				     c->by_ref, c->maybe_modified);
+	}
+    }
+  else
+    {
+      if (!c->by_ref || c->offset < 0)
+	return NULL_TREE;
+      sval = avals->safe_base_sval_at (c->operand_num);
+    }
+
+  if (!sval || sval == error_mark_node)
+    return NULL_TREE;
+
+  STRIP_NOPS (sval);
+  if (TREE_CODE (sval) != ADDR_EXPR)
     return NULL_TREE;
 
   poly_int64 byte_off;
@@ -731,20 +793,7 @@ evaluate_conditions_for_known_args (struct cgraph_node *node,
 	      && (avals->safe_sval_at(c->operand_num) == error_mark_node))
 	    continue;
 
-	  if (c->unknown_offset)
-	    {
-	      res = evaluate_unknown_offset_condition (c, avals);
-	      if (res && integer_zerop (res))
-		continue;
-	      if (res && integer_onep (res))
-		{
-		  clause |= 1 << (i + ipa_predicate::first_dynamic_condition);
-		  nonspec_clause
-		    |= 1 << (i + ipa_predicate::first_dynamic_condition);
-		  continue;
-		}
-	    }
-	  else
+	  if (!c->unknown_offset)
 	    {
 	      if (tree sval = avals->safe_sval_at (c->operand_num))
 		val = ipa_find_agg_cst_from_init (sval, c->offset, c->by_ref,
@@ -758,6 +807,19 @@ evaluate_conditions_for_known_args (struct cgraph_node *node,
 		  ipa_argagg_value_list avs (avals);
 		  val = avs.get_value (c->operand_num, c->offset / BITS_PER_UNIT,
 				       c->by_ref, c->maybe_modified);
+		}
+	    }
+	  if (c->unknown_offset || (!val && c->by_ref))
+	    {
+	      res = evaluate_unknown_offset_condition (node, c, avals);
+	      if (res && integer_zerop (res))
+		continue;
+	      if (res && integer_onep (res))
+		{
+		  clause |= 1 << (i + ipa_predicate::first_dynamic_condition);
+		  nonspec_clause
+		    |= 1 << (i + ipa_predicate::first_dynamic_condition);
+		  continue;
 		}
 	    }
 	}
@@ -1017,11 +1079,25 @@ evaluate_properties_for_edge (struct cgraph_edge *e, bool inline_p,
 		      avals->m_known_vals.safe_grow_cleared (count, true);
 		    avals->m_known_vals[i] = cst;
 		  }
-		else if (inline_p && !es->param[i].change_prob)
+		else
 		  {
-		    if (!avals->m_known_vals.length ())
-		      avals->m_known_vals.safe_grow_cleared (count, true);
-		    avals->m_known_vals[i] = error_mark_node;
+		    if (inline_p && !es->param[i].change_prob)
+		      {
+			if (!avals->m_known_vals.length ())
+			  avals->m_known_vals.safe_grow_cleared (count, true);
+			avals->m_known_vals[i] = error_mark_node;
+		      }
+		    if (tree base_cst
+			  = ipa_base_value_from_jfunc (caller_parms_info, jf,
+						       type))
+		      {
+			gcc_checking_assert (TREE_CODE (base_cst)
+					     != TREE_BINFO);
+			if (!avals->m_known_base_vals.length ())
+			  avals->m_known_base_vals.safe_grow_cleared (count,
+								      true);
+			avals->m_known_base_vals[i] = base_cst;
+		      }
 		  }
 
 		/* If we failed to get simple constant, try value range.  */
@@ -1050,7 +1126,7 @@ evaluate_properties_for_edge (struct cgraph_edge *e, bool inline_p,
 		if (fre_will_run_p (caller))
 		  ipa_push_agg_values_from_jfunc (caller_parms_info,
 						  caller, &jf->agg, i,
-						  &avals->m_known_aggs);
+						  &avals->m_known_aggs, true);
 	      }
 
 	    /* For calls used in polymorphic calls we further determine
@@ -1675,7 +1751,9 @@ unmodified_parm_or_parm_agg_item (struct ipa_func_body_info *fbi,
     {
       aggpos->maybe_modified = !guaranteed_unmodified;
       gcc_checking_assert (!aggpos->maybe_modified || aggpos->by_ref);
-      gcc_checking_assert (!aggpos->unknown_offset || aggpos->offset == -1);
+      gcc_checking_assert (!aggpos->unknown_offset || aggpos->offset >= -1);
+      gcc_checking_assert (aggpos->offset != -1
+			   || (aggpos->unknown_offset && aggpos->by_ref));
       return true;
     }
   return false;
@@ -1723,7 +1801,7 @@ eliminated_by_inlining_prob (ipa_func_body_info *fbi, gimple *stmt)
   enum gimple_code code = gimple_code (stmt);
   enum tree_code rhs_code;
 
-  if (!optimize)
+  if (!optimize || gimple_has_volatile_ops (stmt))
     return 0;
 
   switch (code)
@@ -1791,6 +1869,16 @@ eliminated_by_inlining_prob (ipa_func_body_info *fbi, gimple *stmt)
 	  if (rhs_free && is_gimple_reg (lhs))
 	    lhs_free = true;
 
+	  /* Whether the statement writes to the return value, either directly
+	     or through the invisible reference.  */
+	  bool lhs_retval
+	    = (TREE_CODE (inner_lhs) == RESULT_DECL
+	       || (TREE_CODE (inner_lhs) == MEM_REF
+		   && TREE_CODE (TREE_OPERAND (inner_lhs, 0)) == SSA_NAME
+		   && SSA_NAME_VAR (TREE_OPERAND (inner_lhs, 0))
+		   && (TREE_CODE (SSA_NAME_VAR (TREE_OPERAND (inner_lhs, 0)))
+		       == RESULT_DECL)));
+
 	  /* Writes to parameters, parameters passed by value and return value
 	     (either directly or passed via invisible reference) are free.
 
@@ -1820,22 +1908,27 @@ eliminated_by_inlining_prob (ipa_func_body_info *fbi, gimple *stmt)
 	     }
 	     For that we either need to copy ipa-split logic detecting writes
 	     to return value.  */
-	  if (TREE_CODE (inner_lhs) == PARM_DECL
-	      || TREE_CODE (inner_lhs) == RESULT_DECL
+	  if (lhs_retval
+	      || TREE_CODE (inner_lhs) == PARM_DECL
 	      || (TREE_CODE (inner_lhs) == MEM_REF
-		  && (unmodified_parm (fbi, stmt, TREE_OPERAND (inner_lhs, 0),
-				       NULL)
-		      || (TREE_CODE (TREE_OPERAND (inner_lhs, 0)) == SSA_NAME
-			  && SSA_NAME_VAR (TREE_OPERAND (inner_lhs, 0))
-			  && TREE_CODE (SSA_NAME_VAR (TREE_OPERAND
-						      (inner_lhs,
-						       0))) == RESULT_DECL))))
+		  && unmodified_parm (fbi, stmt, TREE_OPERAND (inner_lhs, 0),
+				      NULL)))
 	    lhs_free = true;
 	  if (lhs_free
 	      && (is_gimple_reg (rhs) || is_gimple_min_invariant (rhs)))
 	    rhs_free = true;
 	  if (lhs_free && rhs_free)
 	    return 1;
+	  /* Credit an aggregate copy into the return value from a local
+	     variable or parameter whose address is not taken as eliminated
+	     by inlining.  Field accesses in the caller can allow SRA to
+	     remove the copy.  */
+	  if (lhs_retval
+	      && AGGREGATE_TYPE_P (TREE_TYPE (lhs))
+	      && (VAR_P (inner_rhs) || TREE_CODE (inner_rhs) == PARM_DECL)
+	      && auto_var_in_fn_p (inner_rhs, current_function_decl)
+	      && !TREE_ADDRESSABLE (inner_rhs))
+	    return 2;
 	}
       return 0;
     default:
@@ -1902,13 +1995,14 @@ decompose_param_expr (struct ipa_func_body_info *fbi,
 	  continue;
 	}
 
-      if (!is_gimple_assign (stmt = SSA_NAME_DEF_STMT (expr)))
+      gassign *a_stmt = dyn_cast<gassign *> (stmt = SSA_NAME_DEF_STMT (expr));
+      if (!a_stmt)
 	break;
 
-      switch (gimple_assign_rhs_class (stmt))
+      switch (gimple_assign_rhs_class (a_stmt))
 	{
 	case GIMPLE_SINGLE_RHS:
-	  expr = gimple_assign_rhs1 (stmt);
+	  expr = gimple_assign_rhs1 (a_stmt);
 	  continue;
 
 	case GIMPLE_UNARY_RHS:
@@ -1933,8 +2027,8 @@ decompose_param_expr (struct ipa_func_body_info *fbi,
 
       if (param_ops_p)
 	{
-	  eval_op.code = gimple_assign_rhs_code (stmt);
-	  eval_op.type = TREE_TYPE (gimple_assign_lhs (stmt));
+	  eval_op.code = gimple_assign_rhs_code (a_stmt);
+	  eval_op.type = TREE_TYPE (gimple_assign_lhs (a_stmt));
 	  eval_op.val[0] = NULL_TREE;
 	  eval_op.val[1] = NULL_TREE;
 	}
@@ -2092,7 +2186,9 @@ set_cond_stmt_execution_predicate (struct ipa_func_body_info *fbi,
    When FOR_EXECUTION_P is true, bypass computing predicates for edges whose
    destination post-dominates BB (since BB's execution predicate already implies
    execution of its post-dominators).  Populate *EDGE_PREDS with one predicate
-   per edge in BB->succs and return true on success.  */
+   per edge in BB->succs and, when NEG_EDGE_PREDS is non-NULL, populate
+   *NEG_EDGE_PREDS with the negation of each non-default edge's case set
+   (aligned with *EDGE_PREDS).  Return true on success.  */
 
 static bool
 compute_switch_edge_predicates (struct ipa_func_body_info *fbi,
@@ -2101,7 +2197,8 @@ compute_switch_edge_predicates (struct ipa_func_body_info *fbi,
 				basic_block bb,
 				gswitch *swtch,
 				bool for_execution_p,
-				vec<ipa_predicate> *edge_preds)
+				vec<ipa_predicate> *edge_preds,
+				vec<ipa_predicate> *neg_edge_preds = NULL)
 {
   tree op;
   int index;
@@ -2118,7 +2215,13 @@ compute_switch_edge_predicates (struct ipa_func_body_info *fbi,
 			     &param_ops))
     return false;
 
-  auto_vec<std::pair<tree, tree> > ranges;
+  struct switch_case_range
+  {
+    tree min;
+    tree max;
+    bool single_labels_only;
+  };
+  auto_vec<switch_case_range> ranges;
   tree type = TREE_TYPE (op);
   int bound_limit = opt_for_fn (fbi->node->decl,
 				param_ipa_max_switch_predicate_bounds);
@@ -2137,6 +2240,12 @@ compute_switch_edge_predicates (struct ipa_func_body_info *fbi,
   value_range_kind vr_type = get_legacy_range (vr, vr_min, vr_max);
   wide_int vr_wmin = wi::to_wide (vr_min);
   wide_int vr_wmax = wi::to_wide (vr_max);
+  wide_int eff_wmin = (vr_type == VR_RANGE
+		       ? vr_wmin
+		       : wide_int (wi::to_wide (TYPE_MIN_VALUE (type))));
+  wide_int eff_wmax = (vr_type == VR_RANGE
+		       ? vr_wmax
+		       : wide_int (wi::to_wide (TYPE_MAX_VALUE (type))));
 
   hash_map<edge, unsigned> edge_map;
   unsigned edge_idx = 0;
@@ -2144,6 +2253,8 @@ compute_switch_edge_predicates (struct ipa_func_body_info *fbi,
     {
       edge_map.put (e, edge_idx++);
       edge_preds->safe_push (false);
+      if (neg_edge_preds)
+	neg_edge_preds->safe_push (true);
     }
 
   edge default_edge = gimple_switch_edge (cfun, swtch, 0);
@@ -2199,6 +2310,33 @@ compute_switch_edge_predicates (struct ipa_func_body_info *fbi,
       (*edge_preds)[*slot]
 	= p.or_with (summary->conds, (*edge_preds)[*slot]);
 
+      if (neg_edge_preds && e != default_edge)
+	{
+	  ipa_predicate neg_p;
+	  if (min == max)
+	    neg_p = add_condition (summary, params_summary, index, param_type,
+				   &aggpos, NE_EXPR, min, param_ops);
+	  else
+	    {
+	      neg_p = false;
+	      if (wi::lt_p (eff_wmin, wi::to_wide (min), TYPE_SIGN (type)))
+		{
+		  ipa_predicate c = add_condition (summary, params_summary,
+						   index, param_type, &aggpos,
+						   LT_EXPR, min, param_ops);
+		  neg_p = neg_p.or_with (summary->conds, c);
+		}
+	      if (wi::lt_p (wi::to_wide (max), eff_wmax, TYPE_SIGN (type)))
+		{
+		  ipa_predicate c = add_condition (summary, params_summary,
+						   index, param_type, &aggpos,
+						   GT_EXPR, max, param_ops);
+		  neg_p = neg_p.or_with (summary->conds, c);
+		}
+	    }
+	  (*neg_edge_preds)[*slot] &= neg_p;
+	}
+
       /* If there are too many disjoint case ranges, predicate for default
 	 case might become too complicated.  So add a limit here.  */
       if (bound_count > bound_limit)
@@ -2209,7 +2347,7 @@ compute_switch_edge_predicates (struct ipa_func_body_info *fbi,
       if (!ranges.is_empty ())
 	{
 	  wide_int curr_wmin = wi::to_wide (min);
-	  wide_int last_wmax = wi::to_wide (ranges.last ().second);
+	  wide_int last_wmax = wi::to_wide (ranges.last ().max);
 
 	  /* Merge case ranges if they are continuous.  */
 	  if (curr_wmin == last_wmax + 1)
@@ -2231,12 +2369,19 @@ compute_switch_edge_predicates (struct ipa_func_body_info *fbi,
       if (new_range)
 	{
 	  bound_count += (min == max) ? 1 : 2;
-	  ranges.safe_push (std::make_pair (min, max));
+	  switch_case_range r = { min, max, min == max };
+	  ranges.safe_push (r);
 	}
       else
 	{
-	  bound_count += (ranges.last ().first == ranges.last ().second);
-	  ranges.last ().second = max;
+	  wide_int curr_wmin = wi::to_wide (min);
+	  wide_int last_wmax = wi::to_wide (ranges.last ().max);
+	  bound_count += (ranges.last ().min == ranges.last ().max);
+	  if (curr_wmin != last_wmax + 1)
+	    ranges.last ().single_labels_only = false;
+	  else
+	    ranges.last ().single_labels_only &= (min == max);
+	  ranges.last ().max = max;
 	}
     }
 
@@ -2245,69 +2390,91 @@ compute_switch_edge_predicates (struct ipa_func_body_info *fbi,
     (*edge_preds)[default_slot] = true;
   else
     {
-      ipa_predicate p_seg = true;
-      ipa_predicate p_all = false;
-
-      if (vr_type != VR_RANGE)
-	{
-	  vr_wmin = wi::to_wide (TYPE_MIN_VALUE (type));
-	  vr_wmax = wi::to_wide (TYPE_MAX_VALUE (type));
-	}
-
-      /* Construct predicate to represent default range set that is negation of
-	 all case ranges.  Case range is classified as containing
-	 single/non-single values.  Suppose a piece of case ranges in the
-	 following.
-
-		    [D1...D2]  [S1] ... [Sn]  [D3...D4]
-
-	 To represent default case's range sets between two non-single value
-	 case ranges (From D2 to D3), we construct predicate as:
-
-		  D2 < x < D3 && x != S1 && ... && x != Sn
-       */
+      /* Prefer NE_EXPR for small contiguous runs of discrete singleton cases
+	 so the default predicate reuses the same NE_EXPR conditions created
+	 for the switch's nonconst predicate instead of allocating new LT/GT
+	 conditions.  */
+      int expanded_clauses = 0;
       for (size_t i = 0; i < ranges.length (); i++)
 	{
-	  tree min = ranges[i].first;
-	  tree max = ranges[i].second;
+	  tree min = ranges[i].min;
+	  tree max = ranges[i].max;
+	  if (min == max)
+	    expanded_clauses += 1;
+	  else if (ranges[i].single_labels_only
+		   && wi::to_widest (max) - wi::to_widest (min) <= 2)
+	    expanded_clauses
+	      += (wi::to_widest (max) - wi::to_widest (min)).to_shwi () + 1;
+	  else
+	    expanded_clauses += 1;
+	}
+      /* Keep default clauses comfortably within ipa_predicate::max_clauses (16)
+	 to leave room for enclosing conditions after inlining.  Only expand
+	 for unknown-offset string switches where NE_EXPR is also stronger for
+	 character-set evaluation and avoids allocating LT/GT conditions.  */
+      bool expand_singletons = (aggpos.unknown_offset
+				&& expanded_clauses <= bound_limit
+				&& expanded_clauses <= 12);
+
+      /* Construct predicate in CNF representing default range set that is
+	 the negation of all merged case ranges:
+	   AND_i (x < min_i || x > max_i)  (or x != min_i for singletons).
+	 Suppress bounds outside [eff_wmin, eff_wmax].  */
+      ipa_predicate p_all = true;
+      for (size_t i = 0; i < ranges.length (); i++)
+	{
+	  tree min = ranges[i].min;
+	  tree max = ranges[i].max;
+	  ipa_predicate p_out;
 
 	  if (min == max)
-	    p_seg &= add_condition (summary, params_summary, index,
-				    param_type, &aggpos, NE_EXPR,
-				    min, param_ops);
+	    p_out = add_condition (summary, params_summary, index,
+				   param_type, &aggpos, NE_EXPR,
+				   min, param_ops);
+	  else if (expand_singletons
+		   && ranges[i].single_labels_only
+		   && wi::to_widest (max) - wi::to_widest (min) <= 2)
+	    {
+	      p_out = true;
+	      widest_int wmin = wi::to_widest (min);
+	      widest_int wmax = wi::to_widest (max);
+	      for (widest_int v = wmin; v <= wmax; ++v)
+		p_out &= add_condition (summary, params_summary, index,
+					param_type, &aggpos, NE_EXPR,
+					wide_int_to_tree (type, v),
+					param_ops);
+	    }
 	  else
 	    {
-	      /* Do not create sub-predicate for range that is beyond low
-		 bound of switch index.  */
-	      if (wi::lt_p (vr_wmin, wi::to_wide (min), TYPE_SIGN (type)))
+	      p_out = false;
+	      if (wi::lt_p (eff_wmin, wi::to_wide (min), TYPE_SIGN (type)))
 		{
-		  p_seg &= add_condition (summary, params_summary, index,
-					  param_type, &aggpos,
-					  LT_EXPR, min, param_ops);
-		  p_all = p_all.or_with (summary->conds, p_seg);
+		  ipa_predicate c = add_condition (summary, params_summary,
+						   index, param_type, &aggpos,
+						   LT_EXPR, min, param_ops);
+		  p_out = p_out.or_with (summary->conds, c);
 		}
-
-	      /* Do not create sub-predicate for range that is beyond up bound
-		 of switch index.  */
-	      if (wi::le_p (vr_wmax, wi::to_wide (max), TYPE_SIGN (type)))
+	      if (wi::lt_p (wi::to_wide (max), eff_wmax, TYPE_SIGN (type)))
 		{
-		  p_seg = false;
-		  break;
+		  ipa_predicate c = add_condition (summary, params_summary,
+						   index, param_type, &aggpos,
+						   GT_EXPR, max, param_ops);
+		  p_out = p_out.or_with (summary->conds, c);
 		}
-
-	      p_seg = add_condition (summary, params_summary, index,
-				     param_type, &aggpos, GT_EXPR,
-				     max, param_ops);
 	    }
+	  p_all &= p_out;
 	}
 
-      p_all = p_all.or_with (summary->conds, p_seg);
       (*edge_preds)[default_slot]
 	= p_all.or_with (summary->conds, (*edge_preds)[default_slot]);
     }
 
   if (!for_execution_p && default_slot != 0)
-    std::swap ((*edge_preds)[0], (*edge_preds)[default_slot]);
+    {
+      std::swap ((*edge_preds)[0], (*edge_preds)[default_slot]);
+      if (neg_edge_preds)
+	std::swap ((*neg_edge_preds)[0], (*neg_edge_preds)[default_slot]);
+    }
 
   vec_free (param_ops);
   return true;
@@ -2601,9 +2768,11 @@ will_be_nonconstant_predicate (struct ipa_func_body_info *fbi,
       if (gswitch *swtch = dyn_cast <gswitch *> (stmt))
 	{
 	  auto_vec<ipa_predicate, 8> edge_preds;
+	  auto_vec<ipa_predicate, 8> neg_edge_preds;
 	  if (!compute_switch_edge_predicates (fbi, summary, params_summary,
 					       gimple_bb (swtch), swtch,
-					       false, &edge_preds))
+					       false, &edge_preds,
+					       &neg_edge_preds))
 	    return p;
 
 	  unsigned n_edges = edge_preds.length ();
@@ -2616,24 +2785,15 @@ will_be_nonconstant_predicate (struct ipa_func_body_info *fbi,
 	      return p;
 
 	  /* Switch is non-constant when at least two distinct outgoing edges
-	     may be taken, i.e. for each edge m some edge j != m is not
-	     excluded.  */
-	  auto_vec<ipa_predicate, 8> suffix_or;
-	  suffix_or.safe_grow_cleared (n_edges + 1, true);
-	  suffix_or[n_edges] = false;
-	  for (unsigned i = n_edges; i-- > 0;)
-	    suffix_or[i]
-	      = suffix_or[i + 1].or_with (summary->conds, edge_preds[i]);
-
-	  ipa_predicate prefix_or = false;
-	  op_non_const = true;
-	  for (unsigned m = 0; m < n_edges; m++)
-	    {
-	      ipa_predicate others
-		= prefix_or.or_with (summary->conds, suffix_or[m + 1]);
-	      op_non_const &= others;
-	      prefix_or = prefix_or.or_with (summary->conds, edge_preds[m]);
-	    }
+	     may be taken: some non-default edge may be taken AND for every
+	     non-default edge m, the index may fall outside edge m's cases.  */
+	  ipa_predicate non_default_or = false;
+	  for (unsigned j = 1; j < n_edges; j++)
+	    non_default_or
+	      = non_default_or.or_with (summary->conds, edge_preds[j]);
+	  op_non_const = non_default_or;
+	  for (unsigned m = 1; m < n_edges; m++)
+	    op_non_const &= neg_edge_preds[m];
 	  return op_non_const;
 	}
 
@@ -3025,8 +3185,8 @@ find_foldable_builtin_expect (basic_block bb)
 
           while (TREE_CODE (arg) == SSA_NAME)
             {
-	      gimple *stmt_tmp = SSA_NAME_DEF_STMT (arg);
-              if (!is_gimple_assign (stmt_tmp))
+	      auto *stmt_tmp = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (arg));
+	      if (!stmt_tmp)
                 break;
               switch (gimple_assign_rhs_code (stmt_tmp))
                 {
@@ -3722,6 +3882,11 @@ analyze_function_body (struct cgraph_node *node, bool early)
 		}
 	    }
 
+	  if (!info->asm_memory_clobber
+	      && gimple_code (stmt) == GIMPLE_ASM
+	      && gimple_asm_clobbers_memory_p (as_a <gasm *> (stmt)))
+	    info->asm_memory_clobber = true;
+
 	  /* For target specific information, we want to scan all statements
 	     rather than those statements with non-zero weights, to avoid
 	     missing to scan something interesting for target information,
@@ -3829,9 +3994,8 @@ analyze_function_body (struct cgraph_node *node, bool early)
 	      for (gsi = gsi_start_bb (body[i]); !gsi_end_p (gsi);
 		   gsi_next (&gsi))
 		{
-		  gimple *stmt = gsi_stmt (gsi);
-
-		  if (!is_gimple_assign (stmt))
+		  auto *stmt = dyn_cast<gassign *> (gsi_stmt (gsi));
+		  if (!stmt)
 		    continue;
 
 		  tree def = gimple_assign_lhs (stmt);
@@ -4128,21 +4292,24 @@ estimate_edge_devirt_benefit (struct cgraph_edge *ie,
   return isummary->inlinable;
 }
 
-/* Increase SIZE, MIN_SIZE (if non-NULL) and TIME for size and time needed to
-   handle edge E with probability PROB.  Set HINTS accordingly if edge may be
-   devirtualized.  AVALS, if non-NULL, describes the context of the call site
-   as far as values of parameters are concerned.  */
+/* Increase SIZE, MIN_SIZE (if non-NULL), TIME (if non-NULL) and NONSPEC_TIME
+   (if non-NULL) for size and time needed to handle edge E with probability
+   PROB.  Set HINTS accordingly if edge may be devirtualized.  AVALS, if
+   non-NULL, describes the context of the call site as far as values of
+   parameters are concerned.  */
 
 static inline void
 estimate_edge_size_and_time (struct cgraph_edge *e, int *size, int *min_size,
-			     sreal *time, ipa_call_arg_values *avals,
-			     ipa_hints *hints)
+			     sreal *time, sreal *nonspec_time,
+			     ipa_call_arg_values *avals, ipa_hints *hints)
 {
   class ipa_call_summary *es = ipa_call_summaries->get (e);
   int call_size = es->call_stmt_size;
   int call_time = es->call_stmt_time;
   int cur_size;
 
+  if (nonspec_time)
+    *nonspec_time += ((sreal)call_time) * e->sreal_frequency ();
   if ((!e->callee || e->speculative)
       && estimate_edge_devirt_benefit (e, &call_size, &call_time, avals))
     {
@@ -4158,9 +4325,9 @@ estimate_edge_size_and_time (struct cgraph_edge *e, int *size, int *min_size,
 }
 
 
-/* Increase SIZE, MIN_SIZE and TIME for size and time needed to handle all
-   calls in NODE.  POSSIBLE_TRUTHS and AVALS describe the context of the call
-   site.
+/* Increase SIZE, MIN_SIZE, TIME and NONSPEC_TIME for size and time needed to
+   handle all calls in NODE.  POSSIBLE_TRUTHS, NONSPEC_POSSIBLE_TRUTHS and
+   AVALS describe the context of the call site.
 
    Helper for estimate_calls_size_and_time which does the same but
    (in most cases) faster.  */
@@ -4168,8 +4335,10 @@ estimate_edge_size_and_time (struct cgraph_edge *e, int *size, int *min_size,
 static void
 estimate_calls_size_and_time_1 (struct cgraph_node *node, int *size,
 			        int *min_size, sreal *time,
+			        sreal *nonspec_time,
 			        ipa_hints *hints,
 			        clause_t possible_truths,
+			        clause_t nonspec_possible_truths,
 				ipa_call_arg_values *avals)
 {
   struct cgraph_edge *e;
@@ -4179,7 +4348,8 @@ estimate_calls_size_and_time_1 (struct cgraph_node *node, int *size,
 	{
 	  gcc_checking_assert (!ipa_call_summaries->get (e));
 	  estimate_calls_size_and_time_1 (e->callee, size, min_size, time,
-					  hints, possible_truths, avals);
+					  nonspec_time, hints, possible_truths,
+					  nonspec_possible_truths, avals);
 
 	  continue;
 	}
@@ -4192,23 +4362,33 @@ estimate_calls_size_and_time_1 (struct cgraph_node *node, int *size,
 	  continue;
 	}
       if (!es->predicate
-	  || es->predicate->evaluate (possible_truths))
+	  || es->predicate->evaluate (nonspec_possible_truths))
 	{
-	  /* Predicates of calls shall not use NOT_CHANGED codes,
-	     so we do not need to compute probabilities.  */
-	  estimate_edge_size_and_time (e, size,
-				       es->predicate ? NULL : min_size,
-				       time, avals, hints);
+	  if (!es->predicate || es->predicate->evaluate (possible_truths))
+	    /* Predicates of calls shall not use NOT_CHANGED codes,
+	       so we do not need to compute probabilities.  */
+	    estimate_edge_size_and_time (e, size,
+					 es->predicate ? NULL : min_size,
+					 time, nonspec_time, avals, hints);
+	  else if (nonspec_time)
+	    *nonspec_time
+	      += ((sreal) es->call_stmt_time) * e->sreal_frequency ();
 	}
     }
   for (e = node->indirect_calls; e; e = e->next_callee)
     {
       class ipa_call_summary *es = ipa_call_summaries->get (e);
       if (!es->predicate
-	  || es->predicate->evaluate (possible_truths))
-	estimate_edge_size_and_time (e, size,
-				     es->predicate ? NULL : min_size,
-				     time, avals, hints);
+	  || es->predicate->evaluate (nonspec_possible_truths))
+	{
+	  if (!es->predicate || es->predicate->evaluate (possible_truths))
+	    estimate_edge_size_and_time (e, size,
+					 es->predicate ? NULL : min_size,
+					 time, nonspec_time, avals, hints);
+	  else if (nonspec_time)
+	    *nonspec_time
+	      += ((sreal) es->call_stmt_time) * e->sreal_frequency ();
+	}
     }
 }
 
@@ -4230,7 +4410,7 @@ summarize_calls_size_and_time (struct cgraph_node *node,
       int size = 0;
       sreal time = 0;
 
-      estimate_edge_size_and_time (e, &size, NULL, &time, NULL, NULL);
+      estimate_edge_size_and_time (e, &size, NULL, &time, NULL, NULL, NULL);
 
       ipa_predicate pred = true;
       class ipa_call_summary *es = ipa_call_summaries->get (e);
@@ -4244,7 +4424,7 @@ summarize_calls_size_and_time (struct cgraph_node *node,
       int size = 0;
       sreal time = 0;
 
-      estimate_edge_size_and_time (e, &size, NULL, &time, NULL, NULL);
+      estimate_edge_size_and_time (e, &size, NULL, &time, NULL, NULL, NULL);
       ipa_predicate pred = true;
       class ipa_call_summary *es = ipa_call_summaries->get (e);
 
@@ -4254,15 +4434,17 @@ summarize_calls_size_and_time (struct cgraph_node *node,
     }
 }
 
-/* Increase SIZE, MIN_SIZE and TIME for size and time needed to handle all
-   calls in NODE.  POSSIBLE_TRUTHS and AVALS (the latter if non-NULL) describe
-   context of the call site.  */
+/* Increase SIZE, MIN_SIZE, TIME and NONSPEC_TIME for size and time needed to
+   handle all calls in NODE.  POSSIBLE_TRUTHS, NONSPEC_POSSIBLE_TRUTHS and
+   AVALS (the latter if non-NULL) describe context of the call site.  */
 
 static void
 estimate_calls_size_and_time (struct cgraph_node *node, int *size,
 			      int *min_size, sreal *time,
+			      sreal *nonspec_time,
 			      ipa_hints *hints,
 			      clause_t possible_truths,
+			      clause_t nonspec_possible_truths,
 			      ipa_call_arg_values *avals)
 {
   class ipa_fn_summary *sum = ipa_fn_summaries->get (node);
@@ -4317,6 +4499,7 @@ estimate_calls_size_and_time (struct cgraph_node *node, int *size,
 
       int old_size = *size;
       sreal old_time = time ? *time : 0;
+      sreal old_nonspec_time = nonspec_time ? *nonspec_time : 0;
 
       if (min_size)
 	*min_size += sum->call_size_time_table[0].size;
@@ -4327,11 +4510,16 @@ estimate_calls_size_and_time (struct cgraph_node *node, int *size,
       /* Walk the table and account sizes and times.  */
       for (i = 0; sum->call_size_time_table.iterate (i, &e);
 	   i++)
-	if (e->exec_predicate.evaluate (possible_truths))
+	if (e->exec_predicate.evaluate (nonspec_possible_truths))
 	  {
-	    *size += e->size;
-	    if (time)
-	      *time += e->time;
+	    if (nonspec_time)
+	      *nonspec_time += e->time;
+	    if (e->exec_predicate.evaluate (possible_truths))
+	      {
+		*size += e->size;
+		if (time)
+		  *time += e->time;
+	      }
 	  }
 
       /* Be careful and see if both methods agree.  */
@@ -4341,20 +4529,33 @@ estimate_calls_size_and_time (struct cgraph_node *node, int *size,
 	  && sum->call_size_time_table.length ()
 	     < ipa_fn_summary::max_size_time_table_size)
 	{
-	  estimate_calls_size_and_time_1 (node, &old_size, NULL, &old_time, NULL,
-					  possible_truths, avals);
+	  estimate_calls_size_and_time_1 (node, &old_size, NULL,
+					  time ? &old_time : NULL,
+					  nonspec_time ? &old_nonspec_time
+						       : NULL,
+					  NULL, possible_truths,
+					  nonspec_possible_truths, avals);
 	  gcc_assert (*size == old_size);
 	  if (time && (*time - old_time > 1 || *time - old_time < -1)
 	      && dump_file)
 	    fprintf (dump_file, "Time mismatch in call summary %f!=%f\n",
 		     old_time.to_double (),
 		     time->to_double ());
+	  if (nonspec_time
+	      && (*nonspec_time - old_nonspec_time > 1
+		  || *nonspec_time - old_nonspec_time < -1)
+	      && dump_file)
+	    fprintf (dump_file,
+		     "\nNonspec time mismatch in call summary %f!=%f\n",
+		     old_nonspec_time.to_double (),
+		     nonspec_time->to_double ());
 	}
     }
   /* Slow path by walking all edges.  */
   else
-    estimate_calls_size_and_time_1 (node, size, min_size, time, hints,
-				    possible_truths, avals);
+    estimate_calls_size_and_time_1 (node, size, min_size, time, nonspec_time,
+				    hints, possible_truths,
+				    nonspec_possible_truths, avals);
 }
 
 /* Main constructor for ipa call context.  Memory allocation of ARG_VALUES
@@ -4441,6 +4642,7 @@ ipa_cached_call_context::duplicate_from (const ipa_call_context &ctx)
 	  }
     }
 
+  m_avals.m_known_base_vals = vNULL;
   m_avals.m_known_value_ranges = vNULL;
 }
 
@@ -4455,6 +4657,7 @@ ipa_cached_call_context::release ()
     return;
   m_avals.m_known_aggs.release ();
   m_avals.m_known_vals.release ();
+  m_avals.m_known_base_vals.release ();
   m_avals.m_known_contexts.release ();
   m_inline_param_summary.release ();
 }
@@ -4602,6 +4805,8 @@ ipa_call_context::equal_to (const ipa_call_context &ctx)
 	       != ctx.m_avals.m_known_aggs[j].unit_offset)
 	      || (m_avals.m_known_aggs[i].by_ref
 	       != ctx.m_avals.m_known_aggs[j].by_ref)
+	      || (m_avals.m_known_aggs[i].unknown_offset
+	       != ctx.m_avals.m_known_aggs[j].unknown_offset)
 	      || !operand_equal_p (m_avals.m_known_aggs[i].value,
 				   ctx.m_avals.m_known_aggs[j].value))
 	    return false;
@@ -4649,13 +4854,13 @@ ipa_call_context::estimate_size_and_time (ipa_call_estimates *estimates,
 	  }
     }
 
+  sreal nonspecialized_time = 0;
   if (m_node->callees || m_node->indirect_calls)
     estimate_calls_size_and_time (m_node, &size, &min_size,
 				  est_times ? &time : NULL,
+				  est_times ? &nonspecialized_time : NULL,
 				  est_hints ? &hints : NULL, m_possible_truths,
-				  &m_avals);
-
-  sreal nonspecialized_time = time;
+				  m_nonspec_possible_truths, &m_avals);
 
   min_size += info->size_time_table[0].size;
   for (i = 0; info->size_time_table.iterate (i, &e); i++)
@@ -4887,9 +5092,12 @@ remap_edge_params (struct cgraph_edge *inlined_edge,
 		    es->param[i].points_to_possible_sra_candidate = true;
 		}
 	      if (!es->param[i].points_to_local_or_readonly_memory
-		  && jfunc->type == IPA_JF_CONST
-		  && points_to_local_or_readonly_memory_p
-			 (ipa_get_jf_constant (jfunc)))
+		  && ((jfunc->type == IPA_JF_CONST
+		       && points_to_local_or_readonly_memory_p
+			    (ipa_get_jf_constant (jfunc)))
+		      || (jfunc->type == IPA_JF_CONST_UNKNOWN_OFFSET
+			  && points_to_local_or_readonly_memory_p
+			       (ipa_get_jf_constant_unknown_offset (jfunc)))))
 		es->param[i].points_to_local_or_readonly_memory = true;
 	    }
 	}
@@ -4913,7 +5121,8 @@ remap_edge_summaries (struct cgraph_edge *inlined_edge,
 		      const vec<HOST_WIDE_INT> &offset_map,
 		      const vec<bool> &agg_preserved_map,
 		      clause_t possible_truths,
-		      ipa_predicate *toplev_predicate)
+		      ipa_predicate *toplev_predicate,
+		      class ipa_edge_args *args)
 {
   struct cgraph_edge *e, *next;
   for (e = node->callees; e; e = next)
@@ -4933,7 +5142,7 @@ remap_edge_summaries (struct cgraph_edge *inlined_edge,
 				      callee_info, operand_map,
 				      offset_map, agg_preserved_map,
 				      possible_truths,
-				      *toplev_predicate);
+				      *toplev_predicate, args);
 	      edge_set_predicate (e, &p);
 	    }
 	  else
@@ -4943,7 +5152,7 @@ remap_edge_summaries (struct cgraph_edge *inlined_edge,
 	remap_edge_summaries (inlined_edge, e->callee, info,
 		              params_summary, callee_info,
 			      operand_map, offset_map, agg_preserved_map,
-			      possible_truths, toplev_predicate);
+			      possible_truths, toplev_predicate, args);
     }
   for (e = node->indirect_calls; e; e = next)
     {
@@ -4958,7 +5167,7 @@ remap_edge_summaries (struct cgraph_edge *inlined_edge,
 				 (info, params_summary,
 				  callee_info, operand_map, offset_map,
 				  agg_preserved_map,
-			          possible_truths, *toplev_predicate);
+				  possible_truths, *toplev_predicate, args);
 	  edge_set_predicate (e, &p);
 	}
       else
@@ -4977,7 +5186,8 @@ remap_freqcounting_predicate (class ipa_fn_summary *info,
 			      const vec<HOST_WIDE_INT> &offset_map,
 			      const vec<bool> &agg_preserved_map,
 			      clause_t possible_truths,
-			      ipa_predicate *toplev_predicate)
+			      ipa_predicate *toplev_predicate,
+			      class ipa_edge_args *args)
 
 {
   ipa_freqcounting_predicate *fcp;
@@ -4988,7 +5198,7 @@ remap_freqcounting_predicate (class ipa_fn_summary *info,
 						callee_info, operand_map,
 						offset_map, agg_preserved_map,
 						possible_truths,
-						*toplev_predicate);
+						*toplev_predicate, args);
       if (p != false && p != true)
 	*fcp->predicate &= p;
     }
@@ -5020,6 +5230,7 @@ ipa_merge_fn_summary_after_inlining (struct cgraph_edge *edge)
     toplev_predicate = true;
 
   info->fp_expressions |= callee_info->fp_expressions;
+  info->asm_memory_clobber |= callee_info->asm_memory_clobber;
   info->target_info |= callee_info->target_info;
 
   if (callee_info->conds)
@@ -5027,9 +5238,10 @@ ipa_merge_fn_summary_after_inlining (struct cgraph_edge *edge)
       ipa_auto_call_arg_values avals;
       evaluate_properties_for_edge (edge, true, &clause, NULL, &avals, false);
     }
+  ipa_edge_args *args
+    = ipa_edge_args_sum ? ipa_edge_args_sum->get (edge) : NULL;
   if (ipa_node_params_sum && callee_info->conds)
     {
-      ipa_edge_args *args = ipa_edge_args_sum->get (edge);
       int count = args ? ipa_get_cs_argument_count (args) : 0;
       int i;
 
@@ -5082,13 +5294,13 @@ ipa_merge_fn_summary_after_inlining (struct cgraph_edge *edge)
 			     (info, params_summary,
 			      callee_info, operand_map,
 			      offset_map, agg_preserved_map, clause,
-			      toplev_predicate);
+			      toplev_predicate, args);
       ipa_predicate nonconstp;
       nonconstp = e->nonconst_predicate.remap_after_inlining
 				     (info, params_summary,
 				      callee_info, operand_map,
 				      offset_map, agg_preserved_map, clause,
-				      toplev_predicate);
+				      toplev_predicate, args);
       if (p != false && nonconstp != false)
 	{
 	  sreal add_time = ((sreal)e->time * freq);
@@ -5108,15 +5320,15 @@ ipa_merge_fn_summary_after_inlining (struct cgraph_edge *edge)
   remap_edge_summaries (edge, edge->callee, info, params_summary,
 		 	callee_info, operand_map,
 			offset_map, agg_preserved_map, clause,
-			&toplev_predicate);
+			&toplev_predicate, args);
   remap_freqcounting_predicate (info, params_summary, callee_info,
 				info->loop_iterations, operand_map,
 				offset_map, agg_preserved_map, clause,
-				&toplev_predicate);
+				&toplev_predicate, args);
   remap_freqcounting_predicate (info, params_summary, callee_info,
 				info->loop_strides, operand_map,
 				offset_map, agg_preserved_map, clause,
-				&toplev_predicate);
+				&toplev_predicate, args);
 
   HOST_WIDE_INT stack_frame_offset = ipa_get_stack_frame_offset (edge->callee);
   HOST_WIDE_INT peak = stack_frame_offset + callee_info->estimated_stack_size;
@@ -5130,7 +5342,8 @@ ipa_merge_fn_summary_after_inlining (struct cgraph_edge *edge)
       int edge_size = 0;
       sreal edge_time = 0;
 
-      estimate_edge_size_and_time (edge, &edge_size, NULL, &edge_time, NULL, 0);
+      estimate_edge_size_and_time (edge, &edge_size, NULL, &edge_time, NULL,
+				   NULL, 0);
       /* Unaccount size and time of the optimized out call.  */
       info->account_size_time (-edge_size, -edge_time,
 	 		       es->predicate ? *es->predicate : true,
@@ -5169,10 +5382,13 @@ ipa_update_overall_fn_summary (struct cgraph_node *node, bool reset)
   if (reset)
     info->call_size_time_table.release ();
   if (node->callees || node->indirect_calls)
-    estimate_calls_size_and_time (node, &size_info->size, &info->min_size,
-				  &info->time, NULL,
-				  ~(clause_t) (1 << ipa_predicate::false_condition),
-				  NULL);
+    {
+      clause_t all_true
+	= ~(clause_t) (1 << ipa_predicate::false_condition);
+      estimate_calls_size_and_time (node, &size_info->size, &info->min_size,
+				    &info->time, NULL, NULL, all_true,
+				    all_true, NULL);
+    }
   size_info->size = RDIV (size_info->size, ipa_fn_summary::size_scale);
   info->min_size = RDIV (info->min_size, ipa_fn_summary::size_scale);
 }
@@ -5372,11 +5588,13 @@ inline_read_section (struct lto_file_decl_data *file_data, const char *data,
 	{
 	  info->inlinable = bp_unpack_value (&bp, 1);
 	  info->fp_expressions = bp_unpack_value (&bp, 1);
+	  info->asm_memory_clobber = bp_unpack_value (&bp, 1);
 	  if (!lto_stream_offload_p)
 	    info->target_info = streamer_read_uhwi (&ib);
 	}
       else
 	{
+	  bp_unpack_value (&bp, 1);
 	  bp_unpack_value (&bp, 1);
 	  bp_unpack_value (&bp, 1);
 	  if (!lto_stream_offload_p)
@@ -5400,10 +5618,8 @@ inline_read_section (struct lto_file_decl_data *file_data, const char *data,
 	  c.by_ref = bp_unpack_value (&bp, 1);
 	  c.maybe_modified = bp_unpack_value (&bp, 1);
 	  c.unknown_offset = bp_unpack_value (&bp, 1);
-	  if (c.unknown_offset)
-	    c.offset = -1;
-	  else if (c.agg_contents)
-	    c.offset = streamer_read_uhwi (&ib);
+	  if (c.agg_contents)
+	    c.offset = streamer_read_hwi (&ib);
 	  else
 	    c.offset = 0;
 	  count3 = streamer_read_uhwi (&ib);
@@ -5624,6 +5840,7 @@ ipa_fn_summary_write (void)
 	  bp = bitpack_create (ob->main_stream);
 	  bp_pack_value (&bp, info->inlinable, 1);
 	  bp_pack_value (&bp, info->fp_expressions, 1);
+	  bp_pack_value (&bp, info->asm_memory_clobber, 1);
 	  streamer_write_bitpack (&bp);
 	  if (!lto_stream_offload_p)
 	    streamer_write_uhwi (ob, info->target_info);
@@ -5643,8 +5860,8 @@ ipa_fn_summary_write (void)
 	      bp_pack_value (&bp, c->maybe_modified, 1);
 	      bp_pack_value (&bp, c->unknown_offset, 1);
 	      streamer_write_bitpack (&bp);
-	      if (c->agg_contents && !c->unknown_offset)
-		streamer_write_uhwi (ob, c->offset);
+	      if (c->agg_contents)
+		streamer_write_hwi (ob, c->offset);
 	      streamer_write_uhwi (ob, vec_safe_length (c->param_ops));
 	      for (j = 0; vec_safe_iterate (c->param_ops, j, &op); j++)
 		{

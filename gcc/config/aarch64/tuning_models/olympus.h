@@ -49,8 +49,10 @@ static advsimd_vec_cost olympus_advsimd_vector_cost =
   4, /* reduc_f16_cost  */
   4, /* reduc_f32_cost  */
   4, /* reduc_f64_cost  */
+  0, /* reduc_dotprod_cost  */
   2, /* store_elt_extra_cost  */
   8, /* vec_to_scalar_cost  */
+  1, /* vec_deconstruct_lane_cost  */
   4, /* scalar_to_vec_cost  */
   6, /* align_load_cost  */
   6, /* unalign_load_cost  */
@@ -74,8 +76,10 @@ static sve_vec_cost olympus_sve_vector_cost =
     8, /* reduc_f16_cost  */
     6, /* reduc_f32_cost  */
     4, /* reduc_f64_cost  */
+    0, /* reduc_dotprod_cost  */
     2, /* store_elt_extra_cost  */
     8, /* vec_to_scalar_cost  */
+    1, /* vec_deconstruct_lane_cost  */
     4, /* scalar_to_vec_cost  */
     6, /* align_load_cost  */
     6, /* unalign_load_cost  */
@@ -90,7 +94,8 @@ static sve_vec_cost olympus_sve_vector_cost =
   12, /* gather_load_x64_cost  */
   42, /* gather_load_x32_init_cost  */
   24, /* gather_load_x64_init_cost  */
-  1 /* scatter_store_elt_cost  */
+  1, /* scatter_store_elt_cost  */
+  5  /* read_ffr_cost */
 };
 
 static aarch64_scalar_vec_issue_info olympus_scalar_issue_info =
@@ -132,7 +137,9 @@ static aarch64_sve_vec_issue_info olympus_sve_issue_info =
   },
   2, /* pred_ops_per_cycle  */
   1, /* while_pred_ops  */
+  3, /* int_cmp_ops  */
   0, /* int_cmp_pred_ops  */
+  3, /* fp_cmp_ops  */
   0, /* fp_cmp_pred_ops  */
   1, /* gather_scatter_pair_general_ops  */
   1 /* gather_scatter_pair_pred_ops  */

@@ -1,12 +1,12 @@
 ------------------------------------------------------------------------------
 --                                                                          --
---                    GNAT RUN-TIME LIBRARY COMPONENTS                      --
+--                     GNAT RUN-TIME LIBRARY COMPONENTS                     --
 --                                                                          --
---      S Y S T E M . C O M P A R E _ A R R A Y _ U N S I G N E D _ 1 6     --
+--     S Y S T E M . C O M P A R E _ A R R A Y _ U N S I G N E D _ 1 6      --
 --                                                                          --
 --                                 S p e c                                  --
 --                                                                          --
---          Copyright (C) 2002-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 2002-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -42,11 +42,12 @@ package System.Compare_Array_Unsigned_16 is
      (Left      : System.Address;
       Right     : System.Address;
       Left_Len  : Natural;
-      Right_Len : Natural) return Integer;
+      Right_Len : Natural;
+      Rev_SSO   : Boolean) return Integer;
    --  Compare the array starting at address ``Left`` of length ``Left_Len``
-   --  with the array starting at address ``Right`` of length ``Right_Len``.
-   --  The comparison is in the normal Ada semantic sense of array
-   --  comparison.
+   --  with the array starting at address ``Right`` of length ``Right_Len``,
+   --  stored in reverse scalar storage order when ``Rev_SSO`` is True. The
+   --  comparison is in the normal Ada semantic sense of array comparison.
    --
    --  The result is -1, 0, +1 for ``Left`` < ``Right``, ``Left`` = ``Right``,
    --  ``Left`` > ``Right`` respectively.

@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -2007,7 +2007,10 @@ package body Exp_Pakd is
                  Prefix         => R,
                  Attribute_Name => Name_Address),
 
-               RLexpr)));
+               RLexpr,
+
+               New_Occurrence_Of
+                 (Boolean_Literals (Reverse_Storage_Order (Ltyp)), Loc))));
       end if;
 
       Analyze_And_Resolve (N, Standard_Boolean, Suppress => All_Checks);
